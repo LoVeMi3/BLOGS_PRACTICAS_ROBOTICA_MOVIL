@@ -123,41 +123,46 @@ def plan(pose, blacklist):
     transitable = (matrix == FREE) & ~inflated
 
     start = world_to_cell(pose.x, pose.y)
+    if not (0 <= start[0] < HEIGHT and 0 <= start[1] < WIDTH):
+        return None
     if not transitable[start]:
         start = nearest_free(transitable, start)
         if start is None:
             return None
     
-    lista = [start]
-    inicio = {start: None}
-    target = (0, 0)
-    while lista:
+    queue = deque[start]
+    parent = {start: None}
+    target = None
+    moves = [(-1, 0), (1, 0), (0, -1), (0, 1), 
+            (-1, -1), (-1, 1), (1, -1), (1, 1)]
+    while queue:
         cell = lista.pop()
         if is_frontier(cell, matrix) and not in_blacklist(cell, blacklist):
             target = cell
             break
-        for cada vecino n de cell (8 direcciones):
-            if grid[n] is not None and transitable[n] is not None and n not in inicio:
-                inicio[n] = cell
-                lista.add(n)
+        r, c = cell
+        for dr, dc in moves:
+            n = (r + dr, c + dc)
+            if (0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH
+                and transitable[n] and n not in parent):
+                parent[n] = cell
+                queue.append(n)
     
     if target is None:
         return None
 
     path = []
-    c = target
-    while c is not None:
-        path.append(c)
-        c = lista[c]
+    node = target
+    while node is not None:
+        path.append(node)
+        node = queue[node]
     path.reverse()
 
     cells_wp = make_cells_wp(path, 10)
 
-    waypoints = [cell_to_world(r, co) for (r, co) in cells_wp]
-    tgt = cell_to_world(target)
+    waypoints = [cell_to_world(r, c) for (r, c) in cells_wp]
+    tgt = cell_to_world(target[0], target[1])
     return (waypoints, tgt)
-
-
 
 def classify(grid, grid_visits):
     matrix = np.full((HEIGHT, WIDTH), UNKNOWN, dtype=np.int8)
@@ -259,6 +264,8 @@ def show_map():
 
 #waypoints para cada esquina porque me atraviesa las paredes si no
 def make_cells_wp(path, step):
+    if len(path) < 2:
+        return path
     waypoints = []
     waypoints.append(path[0])
     run = 0
@@ -301,7 +308,7 @@ while True:
     
     if tick % 5 == 0: #~10 Hz
         update_map(pose, laser)
-    elif tick % 50 == 0: #1 segundo
+    if tick % IDEAL_RATE == 0: #1 segundo
         show_map()
     tick += 1
 
