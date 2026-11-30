@@ -116,7 +116,7 @@ de RGB a HSV. Siento que la conclusión sea yo quejándome, pero de verdad que l
 he intentado con las K's.
 
 El vídeo del circuito simple
-(https://youtu.be/7Dr84OfwMbI)
+(https://youtu.be/UyQIqTQELDM)
 
 El video del circuito de Montmelo
 (https://youtu.be/bnBYwmm2mJw)
