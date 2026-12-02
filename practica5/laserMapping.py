@@ -10,10 +10,11 @@ from collections import deque
 
 IDEAL_RATE = 50
 
-V_STRAIGHT = 10 # velocidad lineal máxima
-V_TURN = 6
+V_STRAIGHT = 5 # velocidad lineal máxima
+V_TURN = 3
 
-k_rep = 0.5
+K_REP = 0.5 #ir ajustando
+K_LAT = 0.5 #ir ajustando
 d_influence = 0.85
 d_min = 0.05
 
@@ -25,27 +26,12 @@ STUCK_DIST = 0.15 #m, si en STUCK_TIME te moviste menos, estás atascado
 FRONT_STOP = 0.35 #m, distancia frontal de parada
 ANG_BIG = 0.8 #rad, si el error de rumbo es mayor, giras en el sitio
 
-ROBOT_RADIUS = 0.3 #m, radio del robot + algo de margen
-r0, c0 = world_to_cell(0.0, 0.0)
-r1, c1 = world_to_cell(1.0, 0.0)
-CELLS_PER_M = math.hypot(r1 - r0, c1 - c0)
-R_ROBOT = max(1, math.ceil(ROBOT_RADIUS_M * CELLS_PER_M)
-BLACK_R = 0.5 #m
-
-#y es row, x es col
-#y es HEIGHT, x es WIDTH
-HEIGHT = 970
-WIDTH = 1500
-#el (0,0) del mundo cae en el centro de la matriz
-grid = np.zeros((HEIGHT, WIDTH)) #0 = log-odds, de p = 0.5
-grid_visits = np.zeros((HEIGHT, WIDTH)) #cuántas veces se actualiza cada celda
-
 L_MAX = 5.0
 BLANK = 0.4
 L_BLANK = math.log(BLANK/ (1.0 - BLANK)) #log(p / (1.0 - p)
 TAKEN = 0.7
 L_TAKEN = math.log(TAKEN/ (1.0 - TAKEN))
-SUS = 0.5 #prior
+#SUS = 0.5 #prior
 
 T_FREE = 0.8 #log-odds: ~2 observaciones de libre
 T_OCC = 0.8 #log-odds: ~1 observación de ocupado (L_TAKEN ≈ 0.85)
@@ -58,9 +44,9 @@ NUM_LASER_VALUES = 360
 # estén ocupados o libres, la exploración busca zonas por las que no ha pasado
 
 """def rd(laser, i):
-    #Lectura del láser saturada a 5 m y con valores no finitos -> 5 m.
+    #Lectura del láser saturada a 4 m y con valores no finitos -> 4 m.
     r = laser.values[i]
-    return min(r, 5.0) if math.isfinite(r) else 5.0"""
+    return min(r, 4.0) if math.isfinite(r) else 4.0"""
 
 def world_to_cell(x, y):
     mx, my, non_yaw = WebGUI.poseToMap(x, y, 0)
@@ -69,6 +55,21 @@ def world_to_cell(x, y):
 def cell_to_world(row, col):
     mx, my = WebGUI.mapToPose(col, row, 0)
     return my, mx
+
+ROBOT_RADIUS = 0.3 #m, radio del robot + algo de margen
+r0, c0 = world_to_cell(0.0, 0.0)
+r1, c1 = world_to_cell(1.0, 0.0)
+CELLS_PER_M = math.hypot(r1 - r0, c1 - c0)
+R_ROBOT = max(1, math.ceil(ROBOT_RADIUS * CELLS_PER_M))
+BLACKLIST_RADIUS = 0.5 #m
+
+#y es row, x es col
+#y es HEIGHT, x es WIDTH
+HEIGHT = 970
+WIDTH = 1500
+#el (0,0) del mundo cae en el centro de la matriz
+grid = np.zeros((HEIGHT, WIDTH)) #0 = log-odds, de p = 0.5
+grid_visits = np.zeros((HEIGHT, WIDTH)) #cuántas veces se actualiza cada celda
 
 def norm_angle(a):
     return math.atan2(math.sin(a), math.cos(a))
@@ -136,7 +137,7 @@ def plan(pose, blacklist):
     moves = [(-1, 0), (1, 0), (0, -1), (0, 1), 
             (-1, -1), (-1, 1), (1, -1), (1, 1)]
     while queue:
-        cell = lista.pop()
+        cell = queue.popleft()
         if is_frontier(cell, matrix) and not in_blacklist(cell, blacklist):
             target = cell
             break
@@ -155,7 +156,7 @@ def plan(pose, blacklist):
     node = target
     while node is not None:
         path.append(node)
-        node = queue[node]
+        node = parent[node]
     path.reverse()
 
     cells_wp = make_cells_wp(path, 10)
@@ -182,8 +183,8 @@ def repulsion(laser):
         ang = math.radians(i)
         ox = d * math.sin(ang)
         oy = -d * math.cos(ang)
-        #ir ajustando k_rep
-        mag = k_rep * (((1.0 / d) - (1.0 / d_influence)) / (d * d))
+        #ir ajustando K_REP
+        mag = K_REP * (((1.0 / d) - (1.0 / d_influence)) / (d * d))
         rx += mag * (-ox / d)
         ry += mag * (-oy / d)
     
@@ -246,20 +247,20 @@ def update_map(pose, laser):
         target_row, target_col = world_to_cell(target_x, target_y)
     
         points = get_line_dir((col, row), (target_col, target_row))
-        for px, py in points[:-1]:
+        for px, py in points[:len(points)]:
             if (0 <= py < HEIGHT and 0 <= px < WIDTH):
-                grid[py, px] = max(-L_MAX, min(L_MAX, grid[py, px] + L_BLANK))
+                grid[py, px] = max(-L_MAX, min(L-1_MAX, grid[py, px] + L_BLANK))
                 grid_visits[py, px] += 1
         
-        end_p_x, end_p_y = points[-1] #if swapped, estamos cogiendo al revés
+        end_p_x, end_p_y = points[len(points)]
         if punch and (0 <= end_p_y < HEIGHT and 0 <= end_p_x < WIDTH):
             grid[end_p_y, end_p_x] = max(-L_MAX, min(L_MAX, grid[end_p_y, end_p_x] + L_TAKEN))
             grid_visits[end_p_y, end_p_x] += 1
 
 def show_map():
     img = np.full((HEIGHT, WIDTH), 127, dtype=np.uint8)
-    img[grid < -0.5] = 255
-    img[grid > 0.5] = 0
+    img[grid < -T_FREE.5] = 255
+    img[grid > T_OCC] = 0
     WebGUI.setUserMap(img)
 
 #waypoints para cada esquina porque me atraviesa las paredes si no
@@ -416,7 +417,7 @@ while True:
         v = max(v, 0.2 * V_TURN)
         w = KP_W * err + K_LAT * ry
 
-    w = max(-W_MAX, min(W_MAX, w))
+    w = max(-W_TOL, min(W_TOL, w))
     HAL.setV(v)
     HAL.setW(w)
 

@@ -1,0 +1,110 @@
+Revisión del código de exploración autónoma
+Lista de correcciones y carencias por sección, tras revisar la segunda versión del código frente al enunciado (explorar un almacén, construir un mapa 2D con LIDAR, navegar sin conocimiento previo y parar cuando el área alcanzable esté suficientemente cubierta).
+
+
+1. Resumen y prioridades
+Has corregido varios errores de la primera versión: el orden de definiciones, el paréntesis de R_ROBOT, el nombre ROBOT_RADIUS, la constante BLACKLIST_RADIUS, la cola del BFS (popleft) y la reconstrucción del camino con parent. Buen avance. Pero aparecieron errores nuevos en el mapeado y la visualización, y siguen sin definir algunas constantes.
+Orden recomendado de trabajo:
+1.  Errores que impiden ejecutar (sección 2).
+2.  Bugs lógicos del mapeado y del BFS (secciones 5 y 7).
+3.  Rendimiento del inflado y la planificación (sección 7).
+4.  Criterio de fin y blacklist (sección 8).
+5.  Ajuste del controlador (sección 9).
+6.  Requisitos del enunciado que aún no cubres (sección 10).
+
+
+2. Errores que impiden ejecutar el programa
+Estos hay que arreglarlos antes de probar nada:
+• deque[start] en plan: sigue siendo una indexación de tipo, no crea la cola. Hay que construir un deque con el elemento inicial.
+• KP_W sin definir: se usa en el controlador (giro en sitio y avance) y no existe en las constantes.
+• W_TOL en el recorte final de w: no está definida y además el nombre es confuso (parece la tolerancia de waypoint, que es WP_TOL). Lo que necesitas es una constante de velocidad angular máxima, por ejemplo W_MAX.
+• L-1_MAX en update_map: es una expresión inválida; el límite superior de saturación debe ser L_MAX, como en la otra línea.
+• points[len(points)] en update_map: índice fuera de rango; el último elemento es el de índice len(points) - 1 (o -1).
+• T_FREE.5 en show_map: error de sintaxis; parece un resto de editar el umbral 0.5.
+
+
+3. Constantes y parámetros
+• Velocidades: has bajado V_STRAIGHT a 5 y V_TURN a 3. Comprueba las unidades y los límites reales del robot en el simulador; si son m/s siguen siendo altas para un almacén con pasillos estrechos.
+• Nombres inconsistentes: mezclas K_REP y K_LAT en mayúsculas con d_influence y d_min en minúsculas. No es un error, pero conviene unificar.
+• Rango del láser: el valor 5.0 aparece repetido en update_map, sector_min y los comentarios (que hablan de 4 m). Define una única constante de alcance máximo y úsala en todos sitios.
+• Umbrales de clasificación: T_FREE y T_OCC valen 0.8. Con L_BLANK de aproximadamente -0.405 hacen falta 2 observaciones de libre (queda justo por encima del umbral, -0.81, así que es frágil), y con L_TAKEN de aproximadamente 0.847 basta 1 observación de ocupado. Un solo rayo espurio crea una pared que el inflado agranda. Plantéate pedir más evidencia para ocupado o definir umbrales distintos.
+• Constantes y variables sin uso: la importación de random, la variable rx del controlador (se calcula y no se usa), BLANK y TAKEN solo sirven para derivar L_BLANK y L_TAKEN.
+
+
+4. Conversión de coordenadas y utilidades
+• world_to_cell y cell_to_world: verifica con un ida y vuelta que son realmente inversas. En cell_to_world pasas (col, row) a mapToPose y devuelves (my, mx), es decir, intercambias ejes; comprueba que coincide con el intercambio que haces en world_to_cell.
+• Tamaño de la matriz: 970 por 1500 debe coincidir con el mapa de WebGUI, o setUserMap no se pintará bien. Confírmalo.
+• CELLS_PER_M: se calcula con dos llamadas a la conversión al arrancar. Imprime el valor y comprueba que es razonable; de él depende el radio de inflado R_ROBOT.
+• inflate: con np.roll hay wrap-around (lo que sale por un borde reaparece por el opuesto), de modo que un obstáculo cerca del borde puede inflar celdas en el lado contrario. Además es lento: un disco de desplazamientos completos sobre 1,4 millones de celdas, y se ejecuta en cada replanificación. Usa dilatación morfológica o la transformada de distancia, o trabaja solo sobre el recuadro explorado.
+• nearest_free: correcto como idea. Es un doble bucle en Python, aceptable con radio 15.
+• sector_min: devuelve 5.0 si no hay lecturas válidas; con la constante de alcance única quedaría coherente.
+
+
+5. Mapeado (log-odds)
+• Última celda del rayo: ahora recorres todos los puntos y marcas como libre incluso la celda final, y después, si hay impacto, le sumas L_TAKEN. En una celda de pared eso suma libre y ocupado a la vez (neto de aproximadamente +0.44 por lectura), lo que retrasa la detección de paredes. Lo correcto es: en rayos con impacto, libre en todas menos la última y ocupado en la última; en rayos sin impacto, libre en todas.
+• Rayos sin impacto: marcas libre hasta 5 m, pero esos rayos pueden cruzar paredes o puertas lejanas por ruido de pose. Limita el alcance de borrado a un valor más prudente.
+• Valor de retorno -1: si el robot está fuera del mapa devuelves -1 y nadie lo comprueba.
+• Número de lecturas: el bucle recorre len(laser.values) pero el ángulo asume 1 grado por índice (360 lecturas). Usa siempre NUM_LASER_VALUES o calcula el incremento angular a partir de los datos del láser.
+• Variable punch: se inicializa fuera del bucle y se reasigna en cada vuelta; funciona, pero es más claro decidir dentro del bucle sin estado arrastrado.
+• grid_visits: redundante con el log-odds; una celda con valor distinto de cero ya fue observada. Puedes eliminarla y simplificar classify.
+• Frecuencia de actualización: cada 5 ticks (10 Hz) es razonable, pero con giros rápidos el mapa se emborrona. Considera saltar actualizaciones cuando la velocidad angular es alta.
+• Convenciones de ángulos (corrección a mi revisión anterior): revisándolo con más detalle, son consistentes entre sí: el índice 0 apunta a la derecha del robot (-90 grados), el 90 al frente y el 180 a la izquierda; la repulsión usa x hacia delante e y hacia la izquierda, y los sectores de frente (70-110), izquierda (120-170) y derecha (10-60) encajan. Aun así, compruébalo una vez en el simulador con un obstáculo conocido, porque todo el sistema depende de este supuesto.
+
+
+6. Visualización
+• Una vez corregida la sintaxis, show_map usa T_FREE y T_OCC, que son los mismos umbrales que classify. Es un avance respecto a la versión anterior.
+• Aun así, la imagen se calcula con otra lógica distinta de la clasificación del planificador (no mira grid_visits). Lo ideal es pintar exactamente el resultado de classify para ver lo que ve el planificador.
+• Sería útil pintar también la posición del robot, el objetivo actual y la ruta, para depurar.
+• Al entrar en FIN muestra el mapa final y déjalo visible; ahora se refresca cada segundo, lo cual vale.
+
+
+7. Fronteras y planificación
+• Rendimiento: classify, inflate y un BFS en Python sobre hasta 1,4 millones de celdas pueden tardar varios segundos, y durante ese tiempo el robot está parado y no se actualiza el mapa. Recorta el trabajo al recuadro de las celdas observadas.
+• Fronteras diminutas: una frontera de una sola celda por ruido te mandará a objetivos inútiles. Exige un tamaño mínimo o agrupa fronteras contiguas y elige el centro del grupo.
+• Elección del objetivo: el BFS devuelve la primera frontera, la más cercana en número de celdas. Con 8 vecinos y coste uniforme, las diagonales cuestan lo mismo que las rectas. Es tolerable, pero Dijkstra o A* con coste raíz de 2 en diagonales es más correcto, y permite añadir coste por cercanía a obstáculos.
+• Seguridad de la ruta: el camino puede ir pegado al borde de la zona inflada. Un coste extra cerca de obstáculos da trayectorias más centradas.
+• Inicio no transitable: si usas nearest_free, el primer tramo parte de una celda donde el robot no está; la ruta puede ser incoherente. Añade como primer waypoint la posición real o replanifica al llegar a esa celda.
+• make_cells_wp: con rutas de 8 vecinos, comparar solo la dirección entre pasos genera casi un waypoint por celda en trayectos diagonales. Un suavizado por línea de visibilidad (comprobando con Bresenham que el tramo no cruza celdas inflamadas) reduce mucho los waypoints.
+• Blacklist: añades el objetivo tanto cuando lo alcanzas como cuando hay atasco. Distingue los dos casos: un objetivo alcanzado se descarta, pero un fallo por atasco puede ser temporal y quizá merezca un contador de intentos antes del descarte definitivo.
+• Coste de in_blacklist: convierte cada celda candidata a coordenadas del mundo en cada llamada; aceptable, pero crece con la blacklist.
+
+
+8. Máquina de estados y criterio de fin
+• SEED: bien planteado. Asegúrate de que SEED_W no es tan alto que desenfoque el mapa inicial.
+• Criterio de fin: ahora terminas tras 3 fallos de planificación seguidos. El enunciado pide parar cuando el área alcanzable esté suficientemente cubierta. Distingue dos situaciones: no hay ruta a ninguna frontera, y no quedan fronteras válidas (de tamaño razonable). Solo la segunda es una exploración completada.
+• Replanificación inmediata: en varios casos pones need_replan y haces continue, de modo que el siguiente ciclo vuelve a planificar al instante. Puede producirse un bucle rápido de fallo y replanificación que bloquea al robot. Añade un tiempo mínimo entre planes.
+• Manipulación de last_plan_t: restar REPLAN_PERIOD y sumar 1.5 es difícil de leer. Usa una variable propia, como next_plan_time.
+• Estado al replanificar: tras una parada frontal que activa need_replan no se reinician stuck_ref ni stuck_t, lo que puede generar falsos atascos.
+• Detección de atasco: si el robot está girando en el sitio (por ANG_BIG o por obstáculo frontal) durante más de STUCK_TIME, se detecta como atasco y se descarta un objetivo válido. Mide también el giro acumulado, no solo el desplazamiento.
+• Sin ruta: girar a 0.5 rad/s indefinidamente mientras se reintenta es una espera aceptable, pero limítala en tiempo.
+
+
+9. Controlador y seguridad
+• Constantes del controlador: KP_W y W_MAX deben definirse y calibrarse. Mezclar error de ángulo (rad) con la fuerza ry de la repulsión en w = KP_W * err + K_LAT * ry obliga a calibrar K_LAT con cuidado, porque las unidades no son comparables.
+• Signo de ry: con tu convención (y positivo a la izquierda, w positivo antihorario), un obstáculo a la derecha produce ry positivo y giro a la izquierda; el signo es el correcto. Compruébalo en el simulador.
+• Repulsión: se divide siempre entre 360, lo que diluye la fuerza, y la magnitud crece con 1/d al cuadrado, de modo que una lectura muy cercana puede dominar. Limita la magnitud máxima.
+• Componente rx descartada: podrías usarla para reducir la velocidad cuando hay obstáculos delante.
+• Velocidad mínima forzada: v = max(v, 0.2 * V_TURN) obliga a avanzar aunque el error de rumbo sea grande o el frente esté cerca, justo cuando no debería. Aplica ese mínimo solo si el frente está despejado.
+• Parada frontal: solo mira el sector frontal; al girar en el sitio el robot puede rozar paredes laterales o traseras. Comprueba el radio completo al girar.
+• Giro de escape: eliges el lado por el espacio libre, sin histéresis, y puede oscilar entre izquierda y derecha. Mantén la dirección elegida durante un tiempo mínimo.
+• Giro en sitio: w = KP_W * err puede ser muy pequeño cuando el error es cercano a ANG_BIG; asegura una velocidad angular mínima útil.
+• Waypoint alcanzado: WP_TOL de 0.3 m con waypoints separados por pocas celdas puede saltarse waypoints; revisa su valor frente a la resolución del mapa.
+
+
+10. Lo que pide el enunciado y aún no cubres
+1.  Mapa preciso: no validas la calidad del mapa ni gestionas deriva o ruido de pose. Si la pose es perfecta en el simulador, basta con indicarlo; si no, el mapa se desalineará.
+2.  Cobertura suficiente: no mides el porcentaje explorado ni usas un umbral para decidir que basta. Calcula, por ejemplo, la proporción de fronteras alcanzables restantes o el área libre descubierta respecto a la última medición, y para cuando la mejora sea mínima.
+3.  Navegación segura sin conocimiento previo: cumples la idea con parada frontal y repulsión, pero faltan comportamientos de recuperación en esquinas, pasillos estrechos o puertas (retroceder, girar y replanificar).
+4.  Mapa final: deja el mapa completo en pantalla con la misma clasificación que usa el planificador, y valora volver al punto de partida si tu planteamiento lo requiere.
+
+
+11. Lista final de comprobación
+[ ] El programa arranca sin errores de sintaxis ni de nombres.
+[ ] Ida y vuelta de coordenadas verificado.
+[ ] Una pared conocida aparece en el mapa en su posición correcta.
+[ ] Una zona libre se marca libre y las paredes quedan nítidas.
+[ ] El BFS devuelve rutas que no atraviesan paredes inflamadas.
+[ ] Un plan completo tarda menos de un segundo.
+[ ] El robot no se queda bloqueado en bucles de replanificación.
+[ ] La exploración termina por cobertura, no solo por fallos.
+[ ] El mapa final se muestra y coincide con el entorno.
