@@ -1,0 +1,9 @@
+Tiene que ser un algoritmo concluyente de las partículas.
+Decir con certeza en qué posición creemos que está el robot
+Aprovecharse del cisualizador para comprobar las partículas
+Con la observación del láser ver qué partículas tienen más peso 
+Aplicar casi exactamente el mismo algoritmo de probabilidad que la otra práctica, 
+cada partícula tiene una instancia de la distribución probabilística. Hacemos 
+una estracción de la fdp, se la aplicamos a una partícula que hará la gaussiana.
+
+Localización probabilística muestreada

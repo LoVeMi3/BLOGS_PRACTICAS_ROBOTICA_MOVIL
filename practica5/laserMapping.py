@@ -6,16 +6,25 @@ import math
 import numpy as np
 import time
 from collections import deque
+import heapq
 
 IDEAL_RATE = 50
 
-V_STRAIGHT = 5 # velocidad lineal máxima
-V_TURN = 3
-W_MAX = 3
+V_STRAIGHT = 5.0 # velocidad lineal máxima
+V_TURN = 3.0
+W_MAX = 3.0
+
+#y es row, x es col
+#y es HEIGHT, x es WIDTH
+HEIGHT = 970
+WIDTH = 1500
+#el (0,0) del mundo cae en el centro de la matriz
+grid = np.zeros((HEIGHT, WIDTH)) #0 = log-odds, de p = 0.5
 
 D_INFLUENCE = 0.85
 D_MIN = 0.05
 KONST_REACH = 4.0;
+CLEAR_RANGE = 3 #alcance de borrado para rayos sin punch
 
 SEED_W = 0.8 #rad/s, giro inicial de 360º
 REPLAN_PERIOD = 5.0 #s, cada cuánto replanificas aunque no haga falta
@@ -35,8 +44,10 @@ TAKEN = 0.7
 L_TAKEN = math.log(TAKEN/ (1.0 - TAKEN))
 #SUS = 0.5 #prior
 
-T_FREE = 0.8 #log-odds: ~2 observaciones de libre
-T_OCC = 0.8 #log-odds: ~1 observación de ocupado (L_TAKEN ≈ 0.85)
+#1 obs. libre (-0.405) no basta; 2 (-0.81) sí, con margen
+T_FREE = 0.6
+#1 impacto (0.847) no basta; 2 (1.69) sí
+T_OCC = 1.5 #1.2
 FREE, UNKNOWN, OCCUPIED = -1, 0, 1
 
 NUM_LASER_VALUES = 360
@@ -53,6 +64,8 @@ def cell_to_world(row, col):
     mx, my = WebGUI.mapToPose(col, row, 0)
     return my, mx
 
+# --- FUNCIONES AUXILIARES PARA CALCULAR LA PLANIFICACIÓN ---
+
 ROBOT_RADIUS = 0.3 #m, radio del robot + algo de margen
 r0, c0 = world_to_cell(0.0, 0.0)
 r1, c1 = world_to_cell(1.0, 0.0)
@@ -60,12 +73,12 @@ CELLS_PER_M = math.hypot(r1 - r0, c1 - c0)
 R_ROBOT = max(1, math.ceil(ROBOT_RADIUS * CELLS_PER_M))
 BLACKLIST_RADIUS = 0.5 #m
 
-#y es row, x es col
-#y es HEIGHT, x es WIDTH
-HEIGHT = 970
-WIDTH = 1500
-#el (0,0) del mundo cae en el centro de la matriz
-grid = np.zeros((HEIGHT, WIDTH)) #0 = log-odds, de p = 0.5
+MIN_FRONTIER = max(3, int(0.3 * CELLS_PER_M)) #frontera mínima ≈ 0.3 m
+R_SAFE = max(1, math.ceil(0.4 * CELLS_PER_M)) #zona "incómoda" junto a paredes
+SAFE_COST = 3.0
+MARGIN = R_ROBOT + R_SAFE + 3
+MOVES = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+MAX_SKIP = 40.0
 
 def norm_angle(a):
     return math.atan2(math.sin(a), math.cos(a))
@@ -75,6 +88,48 @@ def sector_min(laser, i0, i1):
     vals = [d for d in laser.values[i0:i1 + 1] if d is not None and math.isfinite(d) and d > 0]
     return min(vals) if vals else KONST_REACH
 
+# FUNCIONES PARA CALCULAR LAS FRONTERAS 
+bb = [HEIGHT, -1, WIDTH, -1]# rmin, rmax, cmin, cmax
+#caja de celdas observadas, se actualiza en update_map
+def bb_update(r, c):
+    r = min(max(r, 0), HEIGHT - 1)
+    c = min(max(c, 0), WIDTH - 1)
+    if r < bb[0]: bb[0] = r
+    if r > bb[1]: bb[1] = r
+    if c < bb[2]: bb[2] = c
+    if c > bb[3]: bb[3] = c
+
+def frontier_mask(mat):
+    free = (mat == FREE)
+    unk = (mat == UNKNOWN)
+    nb = np.zeros_like(unk)
+    nb[1:, :]  |= unk[:-1, :]
+    nb[:-1, :] |= unk[1:, :]
+    nb[:, 1:]  |= unk[:, :-1]
+    nb[:, :-1] |= unk[:, 1:]
+    return free & nb
+
+def frontier_cluster(seed, fmask):
+    cluster, seen, stack = [seed], {seed}, [seed]
+    while stack:
+        r, c = stack.pop()
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                n = (r + dr, c + dc)
+                if (n not in seen and 0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH
+                        and fmask[n]):
+                    seen.add(n); cluster.append(n); stack.append(n)
+    return cluster
+
+def blacklist_mask(blacklist):
+    mat = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    rad = int(math.ceil(BLACKLIST_RADIUS * CELLS_PER_M))
+    for bx, by in blacklist:
+        r, c = world_to_cell(bx, by)
+        mat[max(0, r - rad):r + rad + 1, max(0, c - rad):c + rad + 1] = True
+    return mat
+
+# FUNCIONES PARA CALCULAR EL VALOR DE CADA CELDA
 #marcar como no transitable toda celda a menos que el radio del robot 
 # de una celda OCCUPIED
 #engordamos la velda ocupada
@@ -85,16 +140,6 @@ def inflate(mask, r):
             if dx * dx + dy * dy <= r * r: #disco de radio r
                 out |= np.roll(np.roll(mask, dy, axis=0), dx, axis=1)
     return out
-
-def is_frontier(cell, matrix):
-    r, c = cell
-    if matrix[r, c] != FREE:
-        return False
-    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        nr, nc = r + dr, c + dc
-        if 0 <= nr < HEIGHT and 0 <= nc < WIDTH and matrix[nr, nc] == UNKNOWN:
-            return True #encontrar algún vecino unknown
-    return False
 
 def nearest_free(transitable, start, max_r=15):
     r0, c0 = start
@@ -107,65 +152,10 @@ def nearest_free(transitable, start, max_r=15):
                     best, best_d = (r, c), d
     return best
 
-def in_blacklist(cell, blacklist):
-    wx, wy = cell_to_world(cell[0], cell[1])
-    for bx, by in blacklist:
-        if math.hypot(wx - bx, wy - by) < BLACKLIST_RADIUS:
-            return True
-    return False
-
-def plan(pose, blacklist):
-    matrix = classify(grid)
-    occupied = (matrix == OCCUPIED)
-    inflated = inflate(occupied, R_ROBOT) #radio del robot
-    transitable = (matrix == FREE) & ~inflated
-
-    start = world_to_cell(pose.x, pose.y)
-    if not (0 <= start[0] < HEIGHT and 0 <= start[1] < WIDTH):
-        return None
-    if not transitable[start]:
-        start = nearest_free(transitable, start)
-        if start is None:
-            return None
-    
-    queue = deque[start]
-    parent = {start: None}
-    target = None
-    moves = [(-1, 0), (1, 0), (0, -1), (0, 1), 
-            (-1, -1), (-1, 1), (1, -1), (1, 1)]
-    while queue:
-        cell = queue.popleft()
-        if is_frontier(cell, matrix) and not in_blacklist(cell, blacklist):
-            target = cell
-            break
-        r, c = cell
-        for dr, dc in moves:
-            n = (r + dr, c + dc)
-            if (0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH
-                and transitable[n] and n not in parent):
-                parent[n] = cell
-                queue.append(n)
-    
-    if target is None:
-        return None
-
-    path = []
-    node = target
-    while node is not None:
-        path.append(node)
-        node = parent[node]
-    path.reverse()
-
-    cells_wp = make_cells_wp(path, 10)
-
-    waypoints = [cell_to_world(r, c) for (r, c) in cells_wp]
-    tgt = cell_to_world(target[0], target[1])
-    return (waypoints, tgt)
-
 def classify(grid):
-    matrix = np.full((HEIGHT, WIDTH), UNKNOWN, dtype=np.int8)
-    matrix[visited & (grid < -T_FREE)] = FREE
-    matrix[visited & (grid > T_OCC)] = OCCUPIED
+    matrix = np.full(grid.shape, UNKNOWN, dtype=np.int8)
+    matrix[grid < -T_FREE] = FREE
+    matrix[grid > T_OCC] = OCCUPIED
     return matrix
 
 def repulsion(laser):
@@ -220,58 +210,160 @@ def get_line_dir(origin, end):
         points.reverse()
     return points
 
-#cada haz del láser es una linterna que dice 
-#"hasta aquí no hay nada, y justo aquí hay una pared"
+def line_free(a, b, transitable):
+    for c, r in get_line_dir((a[1], a[0]), (b[1], b[0])): #devuelve (col, row)
+        if not transitable[r, c]:
+            return False
+    return True
+
+#waypoints para cada esquina porque me atraviesa las paredes si no
+def make_cells_wp(path, step):
+    waypoints = [path[0]]
+    i = 0
+    while i < len(path) - 1:
+        j = min(len(path) - 1, i + MAX_SKIP)
+        while j > i + 1 and not line_free(path[i], path[j], transitable):
+            j = -i
+        waypoints.append(path[j])
+        i = j
+    return waypoints
+
+# FUNCIONES PARA EL MAPEO Y LA PLANIFICACIÓN
+
+def add_log(r, c, v):
+    if 0 <= r < HEIGHT and 0 <= c < WIDTH:
+        grid[r, c] = max(-L_MAX, min(L_MAX, grid[r, c] + v))
+
 def update_map(pose, laser):
     row, col = world_to_cell(pose.x, pose.y)
     if not (0 <= row < HEIGHT and 0 <= col < WIDTH):
-        return -1
-    punch = False
+        return False
+    
+    bb_update(row, col)
+
     for i in range(NUM_LASER_VALUES):
         r = laser.values[i]
-        if r is None or not math.isfinite(r) or r >= KONST_REACH:
-            punch = False
-            r = KONST_REACH
-        else:
-            punch = True
+        if r is not None and r <= 0:
+            continue
+        punch = r is not None and math.isfinite(r) and r < KONST_REACH
+        if not punch:
+            r = CLEAR_RANGE
         
         ang = pose.yaw + math.radians(i) - math.pi/2
         target_x = pose.x + r * math.cos(ang)
         target_y = pose.y + r * math.sin(ang)
-    
         target_row, target_col = world_to_cell(target_x, target_y)
     
+        bb_update(target_row, target_col)
+
         points = get_line_dir((col, row), (target_col, target_row))
-        for px, py in points[:len(points) - 1]:
-            if (0 <= py < HEIGHT and 0 <= px < WIDTH):
-                grid[py, px] = max(-L_MAX, min(L_MAX, grid[py, px] + L_BLANK))
-        
-        end_p_x, end_p_y = points[len(points)]
-        if punch and (0 <= end_p_y < HEIGHT and 0 <= end_p_x < WIDTH):
-            grid[end_p_y, end_p_x] = max(-L_MAX, min(L_MAX, grid[end_p_y, end_p_x] + L_TAKEN))
+        free_pts = points[:-1] if hit else points
+        for px, py in free_pts:
+            add_log(py. px, L_BLANK)
+        if hit:
+            px, py = points[-1]
+            add_log(py, px, L_TAKEN)
+    
+    return True
+
+def plan(pose, blacklist):
+    if bb[1] < 0:
+        return "no_path", None
+    r0, r1 = max(0, bb[0] - MARGIN), min(HEIGHT, bb[1] + MARGIN + 1)
+    c0, c1 = max(0, bb[2] - MARGIN), min(WIDTH, bb[3] + MARGIN + 1)
+    sub = (slice(r0, r1), slice(c0, c1))
+
+    matrix = np.full((HEIGHT, WIDTH), UNKNOWN, dtype=np.int8)
+    matrix[sub] = classify(grid[sub])
+    occ = (matrix[sub] == OCCUPIED)
+
+    inflated = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    near = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    inflated[sub] = inflate(occ, R_ROBOT)
+    near[sub] = inflate(occ, R_ROBOT + R_SAFE)
+    transitable = (matrix == FREE) & ~inflated
+
+    fmask = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    fmask[sub] = frontier_mask(matrix[sub])
+    fmask &= ~blacklist_mask(blacklist)
+
+    start = world_to_cell(pose.x, pose.y)
+    if not (0 <= start[0] < HEIGHT and 0 <= start[1] < WIDTH):
+        return "no_path", None
+    start_moved = False
+    if not transitable[start]:
+        start = nearest_free(transitable, start)
+        if start is None:
+            return "no_path", None
+        start_moved = True
+    
+    dist = {start: 0.0}
+    parent = {start: None}
+    heap = [(0.0, start)]
+    closed, small = set(), set()
+    target = None
+
+    while heap:
+        d, cell = heapq.heappop(heap)
+        if cell in closed:
+            continue
+        closed.add(cell)
+
+        if fmask[cell] and cell not in small:
+            cluster = frontier_cluster(cell, fmask)
+            if len(cluster) >= MIN_FRONTIER:
+                cr = sum(p[0] for p in cluster) / len(cluster)
+                cc = sum(p[1] for p in cluster) / len(cluster)
+                cands = [p for p in cluster if p in parent] #alcanzables
+                target = min(cands, key=lambda p: (p[0]-cr)**2 + (p[1]-cc)**2)
+                break
+            small.update(cluster)
+        r, c = cell
+        for dr, dc in MOVES:
+            n = (r + dr, c + dc)
+            if (0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH
+                and transitable[n]):
+                step = 1.414 if (dr and dc) else 1.0
+                nd = d + step * (1.0 + SAFE_COST * near[n])
+                if nd < dist.get(n, 1e18):
+                    dist[n] = nd
+                    parent[n] = cell
+                    heapq.heappush(heap, (nd, n))
+    
+    if target is None:
+        return ("done" if int(fmask.sum()) < MIN_FRONTIER else "no_path"), None
+
+    path = []
+    node = target
+    while node is not None:
+        path.append(node)
+        node = parent[node]
+    path.reverse()
+
+    waypoints = [cell_to_world(r, c) for (r, c) in make_cells_wp(path, transitable)]
+    if start_moved:
+        # primer tramo parte de la posición real
+        waypoints.insert(0, (pose.x, pose.y))
+    return "ok", (waypoints, cell_to_world(*target))
 
 def show_map():
-    img = np.full((HEIGHT, WIDTH), 127, dtype=np.uint8)
-    img[grid < -T_FREE] = 255
-    img[grid > T_OCC] = 0
-    WebGUI.setUserMap(img)
+    m = classify(grid)
+    img = np.full(grid.shape, 127, dtype=np.uint8)
+    img[m == FREE] = 255
+    img[m == OCCUPIED] = 0
 
-#waypoints para cada esquina porque me atraviesa las paredes si no
-def make_cells_wp(path, step):
-    if len(path) < 2:
-        return path
-    waypoints = []
-    waypoints.append(path[0])
-    run = 0
-    for i in range(1, len(path) - 1):
-        d_prev = (path[i][0] - path[i-1][0], path[i][1] - path[i-1][1])
-        d_next = (path[i+1][0] - path[i][0], path[i+1][1] - path[i][1])
-        run += 1
-        if d_prev != d_next or run >= step: #esquina o tramo largo
-            waypoints.append(path[i])
-            run = 0
-    waypoints.append(path[-1])
-    return waypoints
+    if wps:
+        for wx, wy in wps:
+            r, c = world_to_cell(wx, wy)
+            img[max(0, r - 1):r + 2, max(0, c - 1):c + 2] = 90
+    if tgt:
+        r, c = world_to_cell(*tgt)
+        img[max(0, r - 4):r + 5, max(0, c - 4):c + 5] = 200
+    if pose:
+        r, c = world_to_cell(pose.x, pose.y)
+        img[max(0, r - 3):r + 4, max(0, c - 3):c + 4] = 40
+    
+    WebGUI.setUserMap(img)
 
 # ---------- estado ----------
 SEED, EXPLORING, FIN = 0, 1, 2
@@ -300,8 +392,10 @@ while True:
         continue
     now = time.time()
     
-    if tick % 5 == 0: #~10 Hz
-        update_map(pose, laser)
+    if tick % 5 == 0 and not update_map(pose, laser): #~10 Hz
+        print("Robot fuera del mapa")
+        HAL.setV(0.0); HAL.setW(0.0)
+        state = FIN
     if tick % IDEAL_RATE == 0: #1 segundo
         show_map()
     tick += 1
