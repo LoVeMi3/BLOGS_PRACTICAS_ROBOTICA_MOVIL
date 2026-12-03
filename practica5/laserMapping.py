@@ -5,14 +5,14 @@ import Frequency
 import math
 import numpy as np
 import time
-from collections import deque
 import heapq
 
 IDEAL_RATE = 50
 
-V_STRAIGHT = 5.0 # velocidad lineal máxima
-V_TURN = 3.0
+V_STRAIGHT = 1.0 # velocidad lineal máxima
+V_TURN = 1.0
 W_MAX = 3.0
+W_MIN = 0.5
 
 #y es row, x es col
 #y es HEIGHT, x es WIDTH
@@ -27,17 +27,20 @@ KONST_REACH = 4.0;
 CLEAR_RANGE = 3 #alcance de borrado para rayos sin punch
 
 SEED_W = 0.8 #rad/s, giro inicial de 360º
+SEED_V = 0.8
 REPLAN_PERIOD = 5.0 #s, cada cuánto replanificas aunque no haga falta
-WP_TOL = 0.3 #m, distancia a la que das un waypoint por alcanzado
-STUCK_TIME = 4.0 #s, ventana para detectar atasco
-STUCK_DIST = 0.15 #m, si en STUCK_TIME te moviste menos, estás atascado
-FRONT_STOP = 0.35 #m, distancia frontal de parada
+WP_TOL = 0.3 #mantenerlo si el ruido de odom es < 0.1 m
+STUCK_TIME = 2.0 #s, ventana para detectar atasco
+STUCK_DIST = 0.45 #subir si el ruido de odom es alto
+FRONT_STOP = 0.55 #m, distancia frontal de parada
 ANG_BIG = 0.8 #rad, si el error de rumbo es mayor, giras en el sitio
+T_UNK = 0.05 # |log-odds| por debajo de esto = "desconocido de verdad"
+SEED_TIMEOUT = 1.5 * (2 * math.pi / SEED_W)
 
 KP_W = 0.5 #ir ajustando
-K_LAT = 0.5 #ir ajustando
+K_LAT = 1.0 #ir ajustando
 
-L_MAX = 5.0
+L_MAX = 3.0
 BLANK = 0.4
 L_BLANK = math.log(BLANK/ (1.0 - BLANK)) #log(p / (1.0 - p)
 TAKEN = 0.7
@@ -60,9 +63,9 @@ def world_to_cell(x, y):
     mx, my, non_yaw = WebGUI.poseToMap(x, y, 0)
     return int(round(my)), int(round(mx)) #fila, columna
 
-def cell_to_world(row, col):
-    mx, my = WebGUI.mapToPose(col, row, 0)
-    return my, mx
+#def cell_to_world(row, col):
+#    mx, my = WebGUI.mapToPose(col, row)
+#    return mx, my
 
 # --- FUNCIONES AUXILIARES PARA CALCULAR LA PLANIFICACIÓN ---
 
@@ -71,22 +74,39 @@ r0, c0 = world_to_cell(0.0, 0.0)
 r1, c1 = world_to_cell(1.0, 0.0)
 CELLS_PER_M = math.hypot(r1 - r0, c1 - c0)
 R_ROBOT = max(1, math.ceil(ROBOT_RADIUS * CELLS_PER_M))
-BLACKLIST_RADIUS = 0.5 #m
+BLACKLIST_RADIUS = 0.25 #m
+reach_count = {}
+MIN_REGION = int(CELLS_PER_M ** 2)
+MAX_REACHES = 2 #veces que se puede "alcanzar" una frontera antes de vetarla
 
 MIN_FRONTIER = max(3, int(0.3 * CELLS_PER_M)) #frontera mínima ≈ 0.3 m
 R_SAFE = max(1, math.ceil(0.4 * CELLS_PER_M)) #zona "incómoda" junto a paredes
 SAFE_COST = 3.0
 MARGIN = R_ROBOT + R_SAFE + 3
 MOVES = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-MAX_SKIP = 40.0
+MAX_SKIP = 40
 
 def norm_angle(a):
     return math.atan2(math.sin(a), math.cos(a))
+
+def key_of(p):
+    # misma cuantización para fail_count y reach_count
+    return (round(p[0] / BLACKLIST_RADIUS), round(p[1] / BLACKLIST_RADIUS))
 
 def sector_min(laser, i0, i1):
     #mínimo de las lecturas válidas entre los índices i0..i1
     vals = [d for d in laser.values[i0:i1 + 1] if d is not None and math.isfinite(d) and d > 0]
     return min(vals) if vals else KONST_REACH
+
+# FUNCIONES PARA CALCULAR LA RECUPERACIÓN DEL ROBOT
+# al encontrarse con esquinas, pasillos y puertas
+def best_heading(yaw, laser):
+    vals = np.array([d if (d is not None and math.isfinite(d) and d > 0) else KONST_REACH
+                     for d in laser.values[:NUM_LASER_VALUES]])
+    padded = np.concatenate([vals[-15:], vals, vals[:15]])
+    smooth = np.convolve(padded, np.ones(31) / 31, mode='valid') #ventana de 30°
+    i = int(np.argmax(smooth))
+    return norm_angle(yaw + math.radians(i) - math.pi / 2)
 
 # FUNCIONES PARA CALCULAR LAS FRONTERAS 
 bb = [HEIGHT, -1, WIDTH, -1]# rmin, rmax, cmin, cmax
@@ -99,13 +119,12 @@ def bb_update(r, c):
     if c < bb[2]: bb[2] = c
     if c > bb[3]: bb[3] = c
 
-def frontier_mask(mat):
+def frontier_mask(mat, unk):
     free = (mat == FREE)
-    unk = (mat == UNKNOWN)
     nb = np.zeros_like(unk)
-    nb[1:, :]  |= unk[:-1, :]
+    nb[1:, :] |= unk[:-1, :]
     nb[:-1, :] |= unk[1:, :]
-    nb[:, 1:]  |= unk[:, :-1]
+    nb[:, 1:] |= unk[:, :-1]
     nb[:, :-1] |= unk[:, 1:]
     return free & nb
 
@@ -118,7 +137,9 @@ def frontier_cluster(seed, fmask):
                 n = (r + dr, c + dc)
                 if (n not in seen and 0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH
                         and fmask[n]):
-                    seen.add(n); cluster.append(n); stack.append(n)
+                    seen.add(n)
+                    cluster.append(n)
+                    stack.append(n)
     return cluster
 
 def blacklist_mask(blacklist):
@@ -158,6 +179,11 @@ def classify(grid):
     matrix[grid > T_OCC] = OCCUPIED
     return matrix
 
+MAG_MAX = 10.0 #tope por rayo
+REP_REF = 30.0 #normalización, calíbrala imprimiendo ry con una pared a 0.4 m
+FRONT_CLEAR = 0.8
+TURN_CLEARANCE = 0.2 #radio físico real del robot (sin margen)
+
 def repulsion(laser):
     rx = 0
     ry = 0
@@ -171,10 +197,11 @@ def repulsion(laser):
         oy = -d * math.cos(ang)
         
         mag = D_INFLUENCE * (((1.0 / d) - (1.0 / D_INFLUENCE)) / (d * d))
+        mag = min(mag, MAG_MAX)
         rx += mag * (-ox / d)
         ry += mag * (-oy / d)
     
-    return rx / NUM_LASER_VALUES, ry / NUM_LASER_VALUES
+    return (max(-1.0, min(1.0, rx / REP_REF)), max(-1.0, min(1.0, ry / REP_REF)))
 
 #teorema de bresenham para calcular las celdas libres que hay entre
 # el punto que estamos y al que nos dirigimos
@@ -210,24 +237,6 @@ def get_line_dir(origin, end):
         points.reverse()
     return points
 
-def line_free(a, b, transitable):
-    for c, r in get_line_dir((a[1], a[0]), (b[1], b[0])): #devuelve (col, row)
-        if not transitable[r, c]:
-            return False
-    return True
-
-#waypoints para cada esquina porque me atraviesa las paredes si no
-def make_cells_wp(path, step):
-    waypoints = [path[0]]
-    i = 0
-    while i < len(path) - 1:
-        j = min(len(path) - 1, i + MAX_SKIP)
-        while j > i + 1 and not line_free(path[i], path[j], transitable):
-            j = -i
-        waypoints.append(path[j])
-        i = j
-    return waypoints
-
 # FUNCIONES PARA EL MAPEO Y LA PLANIFICACIÓN
 
 def add_log(r, c, v):
@@ -257,14 +266,32 @@ def update_map(pose, laser):
         bb_update(target_row, target_col)
 
         points = get_line_dir((col, row), (target_col, target_row))
-        free_pts = points[:-1] if hit else points
+        free_pts = points[:-1] if punch else points
         for px, py in free_pts:
-            add_log(py. px, L_BLANK)
-        if hit:
+            add_log(py, px, L_BLANK)
+        if punch:
             px, py = points[-1]
             add_log(py, px, L_TAKEN)
     
     return True
+
+def line_free(a, b, transitable):
+    for c, r in get_line_dir((a[1], a[0]), (b[1], b[0])): #devuelve (col, row)
+        if not transitable[r, c]:
+            return False
+    return True
+
+#waypoints para cada esquina porque me atraviesa las paredes si no
+def make_cells_wp(path, transitable):
+    waypoints = [path[0]]
+    i = 0
+    while i < len(path) - 1:
+        j = min(len(path) - 1, i + MAX_SKIP)
+        while j > i + 1 and not line_free(path[i], path[j], transitable):
+            j -= 1 
+        waypoints.append(path[j])
+        i = j
+    return waypoints
 
 def plan(pose, blacklist):
     if bb[1] < 0:
@@ -284,7 +311,7 @@ def plan(pose, blacklist):
     transitable = (matrix == FREE) & ~inflated
 
     fmask = np.zeros((HEIGHT, WIDTH), dtype=bool)
-    fmask[sub] = frontier_mask(matrix[sub])
+    fmask[sub] = frontier_mask(matrix[sub], np.abs(grid[sub]) < T_UNK)
     fmask &= ~blacklist_mask(blacklist)
 
     start = world_to_cell(pose.x, pose.y)
@@ -331,8 +358,9 @@ def plan(pose, blacklist):
                     heapq.heappush(heap, (nd, n))
     
     if target is None:
-        return ("done" if int(fmask.sum()) < MIN_FRONTIER else "no_path"), None
-
+        if len(closed) < MIN_REGION:
+            return "no_path", None
+        return "done", None
     path = []
     node = target
     while node is not None:
@@ -340,11 +368,11 @@ def plan(pose, blacklist):
         node = parent[node]
     path.reverse()
 
-    waypoints = [cell_to_world(r, c) for (r, c) in make_cells_wp(path, transitable)]
+    waypoints = [(r, c) for (r, c) in make_cells_wp(path, transitable)]
     if start_moved:
         # primer tramo parte de la posición real
         waypoints.insert(0, (pose.x, pose.y))
-    return "ok", (waypoints, cell_to_world(*target))
+    return "ok", (waypoints, target)
 
 def show_map():
     m = classify(grid)
@@ -352,12 +380,12 @@ def show_map():
     img[m == FREE] = 255
     img[m == OCCUPIED] = 0
 
-    if wps:
-        for wx, wy in wps:
+    if waypoints:
+        for wx, wy in waypoints:
             r, c = world_to_cell(wx, wy)
             img[max(0, r - 1):r + 2, max(0, c - 1):c + 2] = 90
-    if tgt:
-        r, c = world_to_cell(*tgt)
+    if target:
+        r, c = world_to_cell(*target)
         img[max(0, r - 4):r + 5, max(0, c - 4):c + 5] = 200
     if pose:
         r, c = world_to_cell(pose.x, pose.y)
@@ -366,10 +394,15 @@ def show_map():
     WebGUI.setUserMap(img)
 
 # ---------- estado ----------
-SEED, EXPLORING, FIN = 0, 1, 2
+SEED, EXPLORING, FIN, RECOVER = 0, 1, 2, 3
 state = SEED
 seed_rot = 0.0
+seed_t0 = 0.0
 last_yaw = None
+rec_phase = 0.0
+rec_t0 = 0.0
+rec_target_yaw = 0.0
+BACK_T = 1.0
 
 waypoints = []
 wp_idx = 0
@@ -377,16 +410,29 @@ target = None
 blacklist = []
 need_replan = True
 last_plan_t = 0.0
-no_target = 0
+fail_count = {}
 
 stuck_ref = None
 stuck_t = 0.0
+STUCK_ROT = 0.3 #rad, 1.5
 tick = 0
+
+#criterio de fin
+MIN_PLAN_DT = 0.5
+NO_PATH_RETRY = 1.5
+NO_PATH_LIMIT = 30.0 #s sin ruta antes de rendirse
+DONE_CONFIRM = 2 #confirmaciones de "no quedan fronteras"
+NO_ROUTE_SPIN_MAX = 6.0 #s girando sin ruta
+
+next_plan_t = 0.0
+no_frontier = 0
+no_path_since = None
+no_route_t0 = None
 
 while True:
     Frequency.tick(IDEAL_RATE)
 
-    pose = HAL.getPose3d()
+    pose = HAL.getOdom()
     laser = HAL.getLaserData()
     if laser is None or len(laser.values) < NUM_LASER_VALUES:
         continue
@@ -406,117 +452,181 @@ while True:
             last_yaw = pose.yaw
         seed_rot += abs(norm_angle(pose.yaw - last_yaw))
         last_yaw = pose.yaw
-        HAL.setV(0.0)
+        HAL.setV(SEED_V)
         HAL.setW(SEED_W)
-        if seed_rot >= 2 * math.pi:
+        if seed_rot >= 2 * math.pi or now - seed_t0 > SEED_TIMEOUT:
             state = EXPLORING
             need_replan = True
             stuck_ref = None
-            stuck_t = 0.0
         continue
     if state == FIN:
         HAL.setV(0.0)
         HAL.setW(0.0)
         continue
-    #state == EXPLORING
-    if not need_replan and now - last_plan_t > REPLAN_PERIOD:
-        need_replan = True
-        stuck_ref = None
-        stuck_t = 0.0
+    if state == RECOVER:
+        if rec_phase == 0: #retroceder
+            rear = sector_min(laser, 250, 290)
+            if rear > 0.4 and (now - rec_t0 < BACK_T):
+                HAL.setV(-0.35 * V_TURN); 
+                HAL.setW(0.2)
+            else:
+                rec_target_yaw = best_heading(pose.yaw, laser)
+                rec_phase = 1
+        else: #girar hacia lo más abierto
+            e = norm_angle(rec_target_yaw - pose.yaw)
+            if abs(e) < 0.15 or (now - rec_t0 > 8.0):
+                state = EXPLORING #replanificar
+                need_replan = True
+                next_plan_t = 0.0
+                stuck_ref = None
+            else:
+                HAL.setV(0.0)
+                HAL.setW(math.copysign(max(abs(KP_W * e), W_MIN), e))
+        continue
+    if state == EXPLORING:
+        if not need_replan and (now - last_plan_t > REPLAN_PERIOD and now >= next_plan_t):
+            need_replan = True
+            stuck_ref = None
+            stuck_t = 0.0
     
-    if need_replan:
-        HAL.setV(0.0)
-        HAL.setW(0.0)
-        update_map(pose, laser)
-        result = plan(pose, blacklist)
-        last_plan_t = time.time()
-        need_replan = False
+        if need_replan and now >= next_plan_t:
+            HAL.setV(0.0)
+            HAL.setW(0.0)
+            status, data = plan(pose, blacklist)
+            last_plan_t = time.time()
+            need_replan = False
+            next_plan_t = last_plan_t + MIN_PLAN_DT
 
-        if result is None:
-            no_target += 1
-            waypoints = []
-            target = None
-            if no_target >= 3:
-                state = FIN
-                show_map()
+            if status == "ok":
+                no_frontier = 0
+                no_path_since = None
+                wps, tgt = data
+                if len(wps) < 2: #ya estamos en la frontera
+                    blacklist.append(tgt)
+                    waypoints = []
+                    need_replan = True
+                else:
+                    waypoints, target, wp_idx = wps, tgt, 1
+                    stuck_ref = None
+                    stuck_t = last_plan_t
+                    no_route_t0 = None
+            elif status == "done": #exploración completada de verdad
+                waypoints, target = [], None
+                no_frontier += 1
+                if no_frontier >= DONE_CONFIRM:
+                    state = FIN
+                    show_map()
+                    continue
+                next_plan_t = last_plan_t + 1.0
+                need_replan = True
+            else: #"no_path", hay fronteras pero no llego
+                waypoints, target = [], None
+                if no_path_since is None:
+                    no_path_since = now
+                if now - no_path_since > NO_PATH_LIMIT:
+                    print("Exploración INCOMPLETA: fronteras inalcanzables")
+                    state = FIN
+                    continue
+                next_plan_t = last_plan_t + NO_PATH_RETRY
+                need_replan = True
+    
+        #sin ruta, girar despacio mientras se reintenta
+        # con un límite de tiempo, no vaya a ser
+        if not waypoints:
+            if no_route_t0 is None:
+                no_route_t0 = now
+            if now - no_route_t0 > NO_ROUTE_SPIN_MAX:
+                state = RECOVER
+                rec_phase = 0.0
+                rec_t0 = now
+                no_route_t0 = None
                 continue
-            last_plan_t = last_plan_t - REPLAN_PERIOD + 1.5 #reintento en 1.5 s
-        else:
-            wps, tgt = result #waypoints, target
-            if len(wps) < 2: #ya estamos en la frontera
-                blacklist.append(tgt)
+            HAL.setV(0.0)
+            HAL.setW(0.5)
+            continue
+    
+       #waypoint alcanzado
+        wx, wy = waypoints[wp_idx]
+        dist = math.hypot(wx - pose.x, wy - pose.y)
+        if dist < WP_TOL:
+            wp_idx += 1
+            if wp_idx >= len(waypoints): #objetivo alcanzado
+                k = key_of(target)
+                reach_count[k] = reach_count.get(k, 0) + 1
+                fail_count.pop(k, None) #se olvidan los fallos
+                if reach_count[k] >= MAX_REACHES:
+                    #la frontera no se resuelve sola 
+                    blacklist.append(target)
+                waypoints = []
+                need_replan = True
+                next_plan_t = 0.0
+                stuck_ref = None
+                HAL.setV(0.0)
+                HAL.setW(0.0)
+                continue
+            wx, wy = waypoints[wp_idx]
+    
+        #atasco
+        if stuck_ref is None:
+        #detector desarmado:, armarlo ahora y no evaluar en este tick
+            stuck_ref = (pose.x, pose.y, pose.yaw)
+            stuck_t = now
+        elif now - stuck_t > STUCK_TIME:
+            moved = math.hypot(pose.x - stuck_ref[0], pose.y - stuck_ref[1])
+            rot = abs(norm_angle(pose.yaw - stuck_ref[2]))
+            if moved < STUCK_DIST and rot < STUCK_ROT:
+                key = key_of(target)
+                fail_count[key] = fail_count.get(key, 0) + 1
+                if fail_count[key] >= 3: #max intentos
+                    blacklist.append(target)
+                    waypoints = []
+                    state = RECOVER
+                    rec_phase = 0
+                    rec_t0 = now
+                    stuck_ref = None #se rearma al volver a EXPLORING
+                    continue
+                #replanificar
+                need_replan = True
+                next_plan_t = 0.0
+                stuck_ref = None
+                continue
+            
+            stuck_ref = (pose.x, pose.y, pose.yaw)
+            stuck_t = now
+
+        # controlador
+        err = norm_angle(math.atan2(wy - pose.y, wx - pose.x) - pose.yaw)
+        front = sector_min(laser, 70, 110)
+        around = sector_min(laser, 0, NUM_LASER_VALUES - 1)
+        rx, ry = repulsion(laser)
+
+        if around < TURN_CLEARANCE:
+        #girar aquí rozaría algo: primero separarse 
+        #(rx > 0 => obstáculo detrás)
+            v = 0.3 * V_TURN if rx > 0 else -0.4 * V_TURN
+            w = 0.0
+        elif front < FRONT_STOP: #seguridad local
+            left = sector_min(laser, 120, 170)
+            right = sector_min(laser, 10, 60)
+            v = 0.0
+            w = 0.8 if left >= right else -0.8
+            if now - last_plan_t > 1.5 and now >= next_plan_t:
                 need_replan = True
                 stuck_ref = None
                 stuck_t = 0.0
-                continue
-            no_target = 0
-            waypoints = wps
-            target = tgt
-            wp_idx = 1
-            stuck_ref = (pose.x, pose.y)
-            stuck_t = last_plan_t
-    
-    #sin ruta: girar despacio mientras se reintenta
-    if not waypoints:
-        HAL.setV(0.0)
-        HAL.setW(0.5)
-        continue
-    
-    #waypoint alcanzado
-    wx, wy = waypoints[wp_idx]
-    dist = math.hypot(wx - pose.x, wy - pose.y)
-    if dist < WP_TOL:
-        wp_idx += 1
-        if wp_idx >= len(waypoints): #objetivo alcanzado
-            blacklist.append(target)
-            waypoints = []
-            need_replan = True
-            stuck_ref = None
-            stuck_t = 0.0
-            HAL.setV(0.0)
-            HAL.setW(0.0)
-            continue
-        wx, wy = waypoints[wp_idx]
-    
-    # atasco
-    if now - stuck_t > STUCK_TIME:
-        moved = math.hypot(pose.x - stuck_ref[0], pose.y - stuck_ref[1])
-        if moved < STUCK_DIST:
-            blacklist.append(target)
-            waypoints = []
-            need_replan = True
-            stuck_ref = None
-            stuck_t = 0.0
-            continue
-        stuck_ref = (pose.x, pose.y)
-        stuck_t = now
+        elif abs(err) > ANG_BIG: #girar en el sitio
+            v = 0.0
+            w = math.copysign(max(abs(KP_W * err), W_MIN), err)
+        else: #avanzar corrigiendo rumbo
+            v = V_STRAIGHT if abs(err) < 0.15 else V_TURN
+            v *= max(0.0, 1.0 - abs(err) / ANG_BIG)
+            if front < FRONT_CLEAR:
+                v *= front / FRONT_CLEAR
+            elif abs(err) < 0.5 * ANG_BIG:
+                v = max(v, 0.3 * V_TURN)
+            w = KP_W * err + K_LAT * ry
 
-    # controlador
-    err = norm_angle(math.atan2(wy - pose.y, wx - pose.x) - pose.yaw)
-    front = sector_min(laser, 70, 110)
-    rx, ry = repulsion(laser)
-
-    if front < FRONT_STOP: #seguridad local
-        left = sector_min(laser, 120, 170)
-        right = sector_min(laser, 10, 60)
-        v = 0.0
-        w = 0.8 if left >= right else -0.8
-        if now - last_plan_t > 1.5:
-            need_replan = True
-            stuck_ref = None
-            stuck_t = 0.0
-    elif abs(err) > ANG_BIG: #girar en el sitio
-        v = 0.0
-        w = KP_W * err
-    else: #avanzar corrigiendo rumbo
-        v = V_STRAIGHT if abs(err) < 0.15 else V_TURN
-        v *= max(0.0, 1.0 - abs(err) / ANG_BIG)
-        if front < 0.8:
-            v *= front / 0.8
-        v = max(v, 0.2 * V_TURN)
-        w = KP_W * err + K_LAT * ry
-
-    w = max(-W_MAX, min(W_MAX, w))
-    HAL.setV(v)
-    HAL.setW(w)
+        w = max(-W_MAX, min(W_MAX, w))
+        HAL.setV(v)
+        HAL.setW(w)
 
