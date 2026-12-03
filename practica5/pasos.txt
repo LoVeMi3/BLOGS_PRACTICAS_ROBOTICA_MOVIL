@@ -1,110 +1,485 @@
-Revisión del código de exploración autónoma
-Lista de correcciones y carencias por sección, tras revisar la segunda versión del código frente al enunciado (explorar un almacén, construir un mapa 2D con LIDAR, navegar sin conocimiento previo y parar cuando el área alcanzable esté suficientemente cubierta).
+2. Errores que impiden ejecutar
+python
+queue = deque([start])
+3. Umbrales
 
+Con L_BLANK ≈ -0.405 y L_TAKEN ≈ 0.847:
 
-1. Resumen y prioridades
-Has corregido varios errores de la primera versión: el orden de definiciones, el paréntesis de R_ROBOT, el nombre ROBOT_RADIUS, la constante BLACKLIST_RADIUS, la cola del BFS (popleft) y la reconstrucción del camino con parent. Buen avance. Pero aparecieron errores nuevos en el mapeado y la visualización, y siguen sin definir algunas constantes.
-Orden recomendado de trabajo:
-1.  Errores que impiden ejecutar (sección 2).
-2.  Bugs lógicos del mapeado y del BFS (secciones 5 y 7).
-3.  Rendimiento del inflado y la planificación (sección 7).
-4.  Criterio de fin y blacklist (sección 8).
-5.  Ajuste del controlador (sección 9).
-6.  Requisitos del enunciado que aún no cubres (sección 10).
+python
+T_FREE = 0.6   # 1 obs. libre (-0.405) no basta; 2 (-0.81) sí, con margen
+T_OCC  = 1.5   # 1 impacto (0.847) no basta; 2 (1.69) sí
 
+Así un rayo espurio ya no crea pared. Si ves que las paredes tardan demasiado en aparecer, baja T_OCC a 1.2, que sigue exigiendo 2 impactos.
 
-2. Errores que impiden ejecutar el programa
-Estos hay que arreglarlos antes de probar nada:
-• deque[start] en plan: sigue siendo una indexación de tipo, no crea la cola. Hay que construir un deque con el elemento inicial.
-• KP_W sin definir: se usa en el controlador (giro en sitio y avance) y no existe en las constantes.
-• W_TOL en el recorte final de w: no está definida y además el nombre es confuso (parece la tolerancia de waypoint, que es WP_TOL). Lo que necesitas es una constante de velocidad angular máxima, por ejemplo W_MAX.
-• L-1_MAX en update_map: es una expresión inválida; el límite superior de saturación debe ser L_MAX, como en la otra línea.
-• points[len(points)] en update_map: índice fuera de rango; el último elemento es el de índice len(points) - 1 (o -1).
-• T_FREE.5 en show_map: error de sintaxis; parece un resto de editar el umbral 0.5.
+6. Visualización (y tu duda sobre grid_visits)
 
+Puedes borrar visited/grid_visits sin problema. Una celda nunca tocada tiene log-odds 0, y 0 no cumple ni < -T_FREE ni > T_OCC, así que ya queda como UNKNOWN. Era redundante.
 
-3. Constantes y parámetros
-• Velocidades: has bajado V_STRAIGHT a 5 y V_TURN a 3. Comprueba las unidades y los límites reales del robot en el simulador; si son m/s siguen siendo altas para un almacén con pasillos estrechos.
-• Nombres inconsistentes: mezclas K_REP y K_LAT en mayúsculas con d_influence y d_min en minúsculas. No es un error, pero conviene unificar.
-• Rango del láser: el valor 5.0 aparece repetido en update_map, sector_min y los comentarios (que hablan de 4 m). Define una única constante de alcance máximo y úsala en todos sitios.
-• Umbrales de clasificación: T_FREE y T_OCC valen 0.8. Con L_BLANK de aproximadamente -0.405 hacen falta 2 observaciones de libre (queda justo por encima del umbral, -0.81, así que es frágil), y con L_TAKEN de aproximadamente 0.847 basta 1 observación de ocupado. Un solo rayo espurio crea una pared que el inflado agranda. Plantéate pedir más evidencia para ocupado o definir umbrales distintos.
-• Constantes y variables sin uso: la importación de random, la variable rx del controlador (se calcula y no se usa), BLANK y TAKEN solo sirven para derivar L_BLANK y L_TAKEN.
+python
+def classify(g):
+    m = np.full(g.shape, UNKNOWN, dtype=np.int8)
+    m[g < -T_FREE] = FREE
+    m[g > T_OCC] = OCCUPIED
+    return m
 
+def show_map(pose=None, wps=None, tgt=None):
+    m = classify(grid)                      # exactamente lo que ve el planificador
+    img = np.full(grid.shape, 127, dtype=np.uint8)
+    img[m == FREE] = 255
+    img[m == OCCUPIED] = 0
 
-4. Conversión de coordenadas y utilidades
-• world_to_cell y cell_to_world: verifica con un ida y vuelta que son realmente inversas. En cell_to_world pasas (col, row) a mapToPose y devuelves (my, mx), es decir, intercambias ejes; comprueba que coincide con el intercambio que haces en world_to_cell.
-• Tamaño de la matriz: 970 por 1500 debe coincidir con el mapa de WebGUI, o setUserMap no se pintará bien. Confírmalo.
-• CELLS_PER_M: se calcula con dos llamadas a la conversión al arrancar. Imprime el valor y comprueba que es razonable; de él depende el radio de inflado R_ROBOT.
-• inflate: con np.roll hay wrap-around (lo que sale por un borde reaparece por el opuesto), de modo que un obstáculo cerca del borde puede inflar celdas en el lado contrario. Además es lento: un disco de desplazamientos completos sobre 1,4 millones de celdas, y se ejecuta en cada replanificación. Usa dilatación morfológica o la transformada de distancia, o trabaja solo sobre el recuadro explorado.
-• nearest_free: correcto como idea. Es un doble bucle en Python, aceptable con radio 15.
-• sector_min: devuelve 5.0 si no hay lecturas válidas; con la constante de alcance única quedaría coherente.
+    def dot(cell, val, rad):
+        r, c = cell
+        img[max(0, r - rad):r + rad + 1, max(0, c - rad):c + rad + 1] = val
 
+    if wps:
+        for wx, wy in wps:
+            dot(world_to_cell(wx, wy), 90, 1)      # ruta
+    if tgt:
+        dot(world_to_cell(*tgt), 200, 4)           # objetivo
+    if pose:
+        dot(world_to_cell(pose.x, pose.y), 40, 3)  # robot
+    WebGUI.setUserMap(img)
 
-5. Mapeado (log-odds)
-• Última celda del rayo: ahora recorres todos los puntos y marcas como libre incluso la celda final, y después, si hay impacto, le sumas L_TAKEN. En una celda de pared eso suma libre y ocupado a la vez (neto de aproximadamente +0.44 por lectura), lo que retrasa la detección de paredes. Lo correcto es: en rayos con impacto, libre en todas menos la última y ocupado en la última; en rayos sin impacto, libre en todas.
-• Rayos sin impacto: marcas libre hasta 5 m, pero esos rayos pueden cruzar paredes o puertas lejanas por ruido de pose. Limita el alcance de borrado a un valor más prudente.
-• Valor de retorno -1: si el robot está fuera del mapa devuelves -1 y nadie lo comprueba.
-• Número de lecturas: el bucle recorre len(laser.values) pero el ángulo asume 1 grado por índice (360 lecturas). Usa siempre NUM_LASER_VALUES o calcula el incremento angular a partir de los datos del láser.
-• Variable punch: se inicializa fuera del bucle y se reasigna en cada vuelta; funciona, pero es más claro decidir dentro del bucle sin estado arrastrado.
-• grid_visits: redundante con el log-odds; una celda con valor distinto de cero ya fue observada. Puedes eliminarla y simplificar classify.
-• Frecuencia de actualización: cada 5 ticks (10 Hz) es razonable, pero con giros rápidos el mapa se emborrona. Considera saltar actualizaciones cuando la velocidad angular es alta.
-• Convenciones de ángulos (corrección a mi revisión anterior): revisándolo con más detalle, son consistentes entre sí: el índice 0 apunta a la derecha del robot (-90 grados), el 90 al frente y el 180 a la izquierda; la repulsión usa x hacia delante e y hacia la izquierda, y los sectores de frente (70-110), izquierda (120-170) y derecha (10-60) encajan. Aun así, compruébalo una vez en el simulador con un obstáculo conocido, porque todo el sistema depende de este supuesto.
+Llamada: show_map(pose, waypoints, target). Si setUserMap acepta 3 canales, puedes hacer np.dstack([img]*3) y pintar robot/ruta/objetivo en colores.
 
+5. Mapeado
+python
+CLEAR_RANGE = 3.0   # alcance de borrado para rayos sin impacto
 
-6. Visualización
-• Una vez corregida la sintaxis, show_map usa T_FREE y T_OCC, que son los mismos umbrales que classify. Es un avance respecto a la versión anterior.
-• Aun así, la imagen se calcula con otra lógica distinta de la clasificación del planificador (no mira grid_visits). Lo ideal es pintar exactamente el resultado de classify para ver lo que ve el planificador.
-• Sería útil pintar también la posición del robot, el objetivo actual y la ruta, para depurar.
-• Al entrar en FIN muestra el mapa final y déjalo visible; ahora se refresca cada segundo, lo cual vale.
+def add_log(r, c, v):
+    if 0 <= r < HEIGHT and 0 <= c < WIDTH:
+        grid[r, c] = max(-L_MAX, min(L_MAX, grid[r, c] + v))
 
+def update_map(pose, laser):
+    row, col = world_to_cell(pose.x, pose.y)
+    if not (0 <= row < HEIGHT and 0 <= col < WIDTH):
+        return False                               # robot fuera del mapa
+    bb_update(row, col)                            # ver sección 7
 
+    for i in range(NUM_LASER_VALUES):
+        r = laser.values[i]
+        if r is not None and r <= 0:               # lectura inválida: se ignora
+            continue
+        hit = r is not None and math.isfinite(r) and r < KONST_REACH
+        if not hit:
+            r = CLEAR_RANGE
+
+        ang = pose.yaw + math.radians(i) - math.pi / 2
+        tr, tc = world_to_cell(pose.x + r * math.cos(ang),
+                               pose.y + r * math.sin(ang))
+        bb_update(tr, tc)
+
+        points = get_line_dir((col, row), (tc, tr))     # lista de (col, fila)
+        free_pts = points[:-1] if hit else points       # con impacto, la última no es libre
+        for px, py in free_pts:
+            add_log(py, px, L_BLANK)
+        if hit:
+            px, py = points[-1]
+            add_log(py, px, L_TAKEN)
+    return True
+
+Uso del valor de retorno en el bucle principal:
+
+python
+if tick % 5 == 0 and not update_map(pose, laser):
+    print("Robot fuera del mapa")
+    HAL.setV(0.0); HAL.setW(0.0)
+    state = FIN
 7. Fronteras y planificación
-• Rendimiento: classify, inflate y un BFS en Python sobre hasta 1,4 millones de celdas pueden tardar varios segundos, y durante ese tiempo el robot está parado y no se actualiza el mapa. Recorta el trabajo al recuadro de las celdas observadas.
-• Fronteras diminutas: una frontera de una sola celda por ruido te mandará a objetivos inútiles. Exige un tamaño mínimo o agrupa fronteras contiguas y elige el centro del grupo.
-• Elección del objetivo: el BFS devuelve la primera frontera, la más cercana en número de celdas. Con 8 vecinos y coste uniforme, las diagonales cuestan lo mismo que las rectas. Es tolerable, pero Dijkstra o A* con coste raíz de 2 en diagonales es más correcto, y permite añadir coste por cercanía a obstáculos.
-• Seguridad de la ruta: el camino puede ir pegado al borde de la zona inflada. Un coste extra cerca de obstáculos da trayectorias más centradas.
-• Inicio no transitable: si usas nearest_free, el primer tramo parte de una celda donde el robot no está; la ruta puede ser incoherente. Añade como primer waypoint la posición real o replanifica al llegar a esa celda.
-• make_cells_wp: con rutas de 8 vecinos, comparar solo la dirección entre pasos genera casi un waypoint por celda en trayectos diagonales. Un suavizado por línea de visibilidad (comprobando con Bresenham que el tramo no cruza celdas inflamadas) reduce mucho los waypoints.
-• Blacklist: añades el objetivo tanto cuando lo alcanzas como cuando hay atasco. Distingue los dos casos: un objetivo alcanzado se descarta, pero un fallo por atasco puede ser temporal y quizá merezca un contador de intentos antes del descarte definitivo.
-• Coste de in_blacklist: convierte cada celda candidata a coordenadas del mundo en cada llamada; aceptable, pero crece con la blacklist.
 
+Estos cinco puntos tocan la misma función, así que te doy plan completa más sus ayudantes.
 
+Caja de celdas observadas (se actualiza en update_map, ver arriba):
+
+python
+bb = [HEIGHT, -1, WIDTH, -1]   # rmin, rmax, cmin, cmax
+
+def bb_update(r, c):
+    r = min(max(r, 0), HEIGHT - 1)
+    c = min(max(c, 0), WIDTH - 1)
+    if r < bb[0]: bb[0] = r
+    if r > bb[1]: bb[1] = r
+    if c < bb[2]: bb[2] = c
+    if c > bb[3]: bb[3] = c
+
+Constantes y ayudantes:
+
+python
+import heapq
+
+MIN_FRONTIER = max(3, int(0.3 * CELLS_PER_M))   # frontera mínima ≈ 0.3 m
+R_SAFE = max(1, math.ceil(0.4 * CELLS_PER_M))   # zona "incómoda" junto a paredes
+SAFE_COST = 3.0
+MARGIN = R_ROBOT + R_SAFE + 3
+MOVES = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+
+def frontier_mask(m):
+    free = (m == FREE)
+    unk = (m == UNKNOWN)
+    nb = np.zeros_like(unk)
+    nb[1:, :]  |= unk[:-1, :]
+    nb[:-1, :] |= unk[1:, :]
+    nb[:, 1:]  |= unk[:, :-1]
+    nb[:, :-1] |= unk[:, 1:]
+    return free & nb
+
+def frontier_cluster(seed, fmask):
+    cluster, seen, stack = [seed], {seed}, [seed]
+    while stack:
+        r, c = stack.pop()
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                n = (r + dr, c + dc)
+                if (n not in seen and 0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH
+                        and fmask[n]):
+                    seen.add(n); cluster.append(n); stack.append(n)
+    return cluster
+
+def blacklist_mask(blacklist):
+    m = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    rad = int(math.ceil(BLACKLIST_RADIUS * CELLS_PER_M))
+    for bx, by in blacklist:
+        r, c = world_to_cell(bx, by)
+        m[max(0, r - rad):r + rad + 1, max(0, c - rad):c + rad + 1] = True
+    return m
+
+Con blacklist_mask ya no necesitas in_blacklist ni is_frontier.
+
+Suavizado por línea de visibilidad (sustituye a make_cells_wp):
+
+python
+MAX_SKIP = 40
+
+def line_free(a, b, transitable):
+    for c, r in get_line_dir((a[1], a[0]), (b[1], b[0])):   # devuelve (col, fila)
+        if not transitable[r, c]:
+            return False
+    return True
+
+def make_cells_wp(path, transitable):
+    wps = [path[0]]
+    i = 0
+    while i < len(path) - 1:
+        j = min(len(path) - 1, i + MAX_SKIP)
+        while j > i + 1 and not line_free(path[i], path[j], transitable):
+            j -= 1
+        wps.append(path[j])
+        i = j
+    return wps
+
+plan: recorte al recuadro, fronteras agrupadas, Dijkstra con coste cerca de obstáculos y posición real como primer waypoint. Devuelve un estado, que se usa en la sección 8:
+
+python
+def plan(pose, blacklist):
+    if bb[1] < 0:
+        return "no_path", None
+    r0, r1 = max(0, bb[0] - MARGIN), min(HEIGHT, bb[1] + MARGIN + 1)
+    c0, c1 = max(0, bb[2] - MARGIN), min(WIDTH, bb[3] + MARGIN + 1)
+    sub = (slice(r0, r1), slice(c0, c1))
+
+    matrix = np.full((HEIGHT, WIDTH), UNKNOWN, dtype=np.int8)
+    matrix[sub] = classify(grid[sub])
+    occ = (matrix[sub] == OCCUPIED)
+
+    inflated = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    near = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    inflated[sub] = inflate(occ, R_ROBOT)
+    near[sub] = inflate(occ, R_ROBOT + R_SAFE)
+    transitable = (matrix == FREE) & ~inflated
+
+    fmask = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    fmask[sub] = frontier_mask(matrix[sub])
+    fmask &= ~blacklist_mask(blacklist)
+
+    start = world_to_cell(pose.x, pose.y)
+    if not (0 <= start[0] < HEIGHT and 0 <= start[1] < WIDTH):
+        return "no_path", None
+    start_moved = False
+    if not transitable[start]:
+        start = nearest_free(transitable, start)
+        if start is None:
+            return "no_path", None
+        start_moved = True
+
+    dist = {start: 0.0}
+    parent = {start: None}
+    heap = [(0.0, start)]
+    closed, small = set(), set()
+    target = None
+
+    while heap:
+        d, cell = heapq.heappop(heap)
+        if cell in closed:
+            continue
+        closed.add(cell)
+
+        if fmask[cell] and cell not in small:
+            cluster = frontier_cluster(cell, fmask)
+            if len(cluster) >= MIN_FRONTIER:
+                cr = sum(p[0] for p in cluster) / len(cluster)
+                cc = sum(p[1] for p in cluster) / len(cluster)
+                cands = [p for p in cluster if p in parent]      # alcanzables
+                target = min(cands, key=lambda p: (p[0]-cr)**2 + (p[1]-cc)**2)
+                break
+            small.update(cluster)
+
+        r, c = cell
+        for dr, dc in MOVES:
+            n = (r + dr, c + dc)
+            if 0 <= n[0] < HEIGHT and 0 <= n[1] < WIDTH and transitable[n]:
+                step = 1.414 if (dr and dc) else 1.0
+                nd = d + step * (1.0 + SAFE_COST * near[n])
+                if nd < dist.get(n, 1e18):
+                    dist[n] = nd
+                    parent[n] = cell
+                    heapq.heappush(heap, (nd, n))
+
+    if target is None:
+        # ¿quedan fronteras válidas que no he podido alcanzar?
+        return ("done" if int(fmask.sum()) < MIN_FRONTIER else "no_path"), None
+
+    path = []
+    node = target
+    while node is not None:
+        path.append(node)
+        node = parent[node]
+    path.reverse()
+
+    waypoints = [cell_to_world(r, c) for r, c in make_cells_wp(path, transitable)]
+    if start_moved:
+        waypoints.insert(0, (pose.x, pose.y))      # primer tramo parte de la posición real
+    return "ok", (waypoints, cell_to_world(*target))
+
+Nota: "done" usa el número de celdas frontera restantes (no en lista negra), no el de clústeres. Es una aproximación suficiente.
+
+Blacklist con reintentos (sustituye a los blacklist.append de atasco):
+
+python
+MAX_TRIES = 3
+fail_count = {}
+
+def register_failure(tgt):
+    key = (round(tgt[0] / BLACKLIST_RADIUS), round(tgt[1] / BLACKLIST_RADIUS))
+    fail_count[key] = fail_count.get(key, 0) + 1
+    if fail_count[key] >= MAX_TRIES:
+        blacklist.append(tgt)
+Objetivo alcanzado: sigues haciendo blacklist.append(target).
+Atasco: register_failure(target).
 8. Máquina de estados y criterio de fin
-• SEED: bien planteado. Asegúrate de que SEED_W no es tan alto que desenfoque el mapa inicial.
-• Criterio de fin: ahora terminas tras 3 fallos de planificación seguidos. El enunciado pide parar cuando el área alcanzable esté suficientemente cubierta. Distingue dos situaciones: no hay ruta a ninguna frontera, y no quedan fronteras válidas (de tamaño razonable). Solo la segunda es una exploración completada.
-• Replanificación inmediata: en varios casos pones need_replan y haces continue, de modo que el siguiente ciclo vuelve a planificar al instante. Puede producirse un bucle rápido de fallo y replanificación que bloquea al robot. Añade un tiempo mínimo entre planes.
-• Manipulación de last_plan_t: restar REPLAN_PERIOD y sumar 1.5 es difícil de leer. Usa una variable propia, como next_plan_time.
-• Estado al replanificar: tras una parada frontal que activa need_replan no se reinician stuck_ref ni stuck_t, lo que puede generar falsos atascos.
-• Detección de atasco: si el robot está girando en el sitio (por ANG_BIG o por obstáculo frontal) durante más de STUCK_TIME, se detecta como atasco y se descarta un objetivo válido. Mide también el giro acumulado, no solo el desplazamiento.
-• Sin ruta: girar a 0.5 rad/s indefinidamente mientras se reintenta es una espera aceptable, pero limítala en tiempo.
 
+Variables nuevas:
+
+python
+MIN_PLAN_DT = 0.5
+NO_PATH_RETRY = 1.5
+NO_PATH_LIMIT = 30.0     # s sin ruta antes de rendirse
+DONE_CONFIRM = 2         # confirmaciones de "no quedan fronteras"
+NO_ROUTE_SPIN_MAX = 6.0  # s girando sin ruta
+
+next_plan_t = 0.0
+no_frontier = 0
+no_path_since = None
+no_route_t0 = None
+stuck_rot = 0.0
+prev_yaw = None
+STUCK_ROT = 1.5          # rad
+
+Bloque de replanificación (sustituye al if need_replan: actual):
+
+python
+if need_replan and now >= next_plan_t:
+    HAL.setV(0.0); HAL.setW(0.0)
+    update_map(pose, laser)
+    status, data = plan(pose, blacklist)
+    last_plan_t = time.time()
+    need_replan = False
+    next_plan_t = last_plan_t + MIN_PLAN_DT
+
+    if status == "ok":
+        no_frontier = 0
+        no_path_since = None
+        wps, tgt = data
+        if len(wps) < 2:                    # ya estamos en la frontera
+            blacklist.append(tgt)
+            waypoints = []
+            need_replan = True
+        else:
+            waypoints, target, wp_idx = wps, tgt, 1
+            stuck_ref, stuck_t, stuck_rot = (pose.x, pose.y), last_plan_t, 0.0
+
+    elif status == "done":                  # exploración completada de verdad
+        waypoints, target = [], None
+        no_frontier += 1
+        if no_frontier >= DONE_CONFIRM:
+            state = FIN
+            show_map(pose)
+            continue
+        next_plan_t = last_plan_t + 1.0
+        need_replan = True
+
+    else:                                   # "no_path": hay fronteras pero no llego
+        waypoints, target = [], None
+        if no_path_since is None:
+            no_path_since = now
+        if now - no_path_since > NO_PATH_LIMIT:
+            print("Exploración INCOMPLETA: fronteras inalcanzables")
+            state = FIN
+            continue
+        next_plan_t = last_plan_t + NO_PATH_RETRY
+        need_replan = True
+
+Con esto desaparece el truco last_plan_t - REPLAN_PERIOD + 1.5. Mientras need_replan espera su turno, el robot sigue con la ruta que tenga, o gira si no hay.
+
+Sin ruta, con límite de tiempo (sustituye al if not waypoints:):
+
+python
+if not waypoints:
+    if no_route_t0 is None:
+        no_route_t0 = now
+    if now - no_route_t0 > NO_ROUTE_SPIN_MAX:
+        start_recover(now)                  # ver sección 10
+        continue
+    HAL.setV(0.0); HAL.setW(0.5)
+    continue
+no_route_t0 = None
+
+Atasco con giro acumulado. Justo después de leer pose:
+
+python
+if prev_yaw is not None:
+    stuck_rot += abs(norm_angle(pose.yaw - prev_yaw))
+prev_yaw = pose.yaw
+
+Y el bloque de atasco:
+
+python
+if now - stuck_t > STUCK_TIME:
+    moved = math.hypot(pose.x - stuck_ref[0], pose.y - stuck_ref[1])
+    if moved < STUCK_DIST and stuck_rot < STUCK_ROT:   # ni avanza ni gira: atasco real
+        register_failure(target)
+        waypoints = []
+        start_recover(now)
+        continue
+    stuck_ref, stuck_t, stuck_rot = (pose.x, pose.y), now, 0.0
+
+Pon también stuck_rot = 0.0 en todos los sitios donde reinicias stuck_t.
 
 9. Controlador y seguridad
-• Constantes del controlador: KP_W y W_MAX deben definirse y calibrarse. Mezclar error de ángulo (rad) con la fuerza ry de la repulsión en w = KP_W * err + K_LAT * ry obliga a calibrar K_LAT con cuidado, porque las unidades no son comparables.
-• Signo de ry: con tu convención (y positivo a la izquierda, w positivo antihorario), un obstáculo a la derecha produce ry positivo y giro a la izquierda; el signo es el correcto. Compruébalo en el simulador.
-• Repulsión: se divide siempre entre 360, lo que diluye la fuerza, y la magnitud crece con 1/d al cuadrado, de modo que una lectura muy cercana puede dominar. Limita la magnitud máxima.
-• Componente rx descartada: podrías usarla para reducir la velocidad cuando hay obstáculos delante.
-• Velocidad mínima forzada: v = max(v, 0.2 * V_TURN) obliga a avanzar aunque el error de rumbo sea grande o el frente esté cerca, justo cuando no debería. Aplica ese mínimo solo si el frente está despejado.
-• Parada frontal: solo mira el sector frontal; al girar en el sitio el robot puede rozar paredes laterales o traseras. Comprueba el radio completo al girar.
-• Giro de escape: eliges el lado por el espacio libre, sin histéresis, y puede oscilar entre izquierda y derecha. Mantén la dirección elegida durante un tiempo mínimo.
-• Giro en sitio: w = KP_W * err puede ser muy pequeño cuando el error es cercano a ANG_BIG; asegura una velocidad angular mínima útil.
-• Waypoint alcanzado: WP_TOL de 0.3 m con waypoints separados por pocas celdas puede saltarse waypoints; revisa su valor frente a la resolución del mapa.
 
+Constantes y repulsión acotada y normalizada. rx, ry salen en [-1, 1] (adimensionales), así que K_LAT queda en rad/s y es fácil de calibrar. Tu convención es: índice 0 = derecha, 90 = frente, 180 = izquierda, y ry > 0 empuja a la izquierda, o sea w > 0. Los signos son coherentes.
 
-10. Lo que pide el enunciado y aún no cubres
-1.  Mapa preciso: no validas la calidad del mapa ni gestionas deriva o ruido de pose. Si la pose es perfecta en el simulador, basta con indicarlo; si no, el mapa se desalineará.
-2.  Cobertura suficiente: no mides el porcentaje explorado ni usas un umbral para decidir que basta. Calcula, por ejemplo, la proporción de fronteras alcanzables restantes o el área libre descubierta respecto a la última medición, y para cuando la mejora sea mínima.
-3.  Navegación segura sin conocimiento previo: cumples la idea con parada frontal y repulsión, pero faltan comportamientos de recuperación en esquinas, pasillos estrechos o puertas (retroceder, girar y replanificar).
-4.  Mapa final: deja el mapa completo en pantalla con la misma clasificación que usa el planificador, y valora volver al punto de partida si tu planteamiento lo requiere.
+python
+MAG_MAX = 10.0        # tope por rayo
+REP_REF = 50.0        # normalización: calíbrala imprimiendo ry con una pared a ~0.4 m
+W_MIN = 0.4           # velocidad angular mínima útil al girar en sitio
+FRONT_CLEAR = 0.8
+TURN_CLEARANCE = 0.2  # radio físico real del robot (sin margen)
+K_LAT = 1.0           # ahora en rad/s
 
+def repulsion(laser):
+    rx = ry = 0.0
+    for i, d in enumerate(laser.values[:NUM_LASER_VALUES]):
+        if d is None or math.isnan(d) or math.isinf(d) or d <= 0.0 or d >= D_INFLUENCE:
+            continue
+        d = max(d, D_MIN)
+        ang = math.radians(i)
+        ox, oy = d * math.sin(ang), -d * math.cos(ang)
+        mag = D_INFLUENCE * (((1.0 / d) - (1.0 / D_INFLUENCE)) / (d * d))
+        mag = min(mag, MAG_MAX)
+        rx += mag * (-ox / d)
+        ry += mag * (-oy / d)
+    return (max(-1.0, min(1.0, rx / REP_REF)),
+            max(-1.0, min(1.0, ry / REP_REF)))
 
-11. Lista final de comprobación
-[ ] El programa arranca sin errores de sintaxis ni de nombres.
-[ ] Ida y vuelta de coordenadas verificado.
-[ ] Una pared conocida aparece en el mapa en su posición correcta.
-[ ] Una zona libre se marca libre y las paredes quedan nítidas.
-[ ] El BFS devuelve rutas que no atraviesan paredes inflamadas.
-[ ] Un plan completo tarda menos de un segundo.
-[ ] El robot no se queda bloqueado en bucles de replanificación.
-[ ] La exploración termina por cobertura, no solo por fallos.
-[ ] El mapa final se muestra y coincide con el entorno.
+Bloque completo del controlador. Incluye velocidad mínima solo con frente libre, uso de rx para frenar, comprobación del radio completo al girar y velocidad angular mínima:
+
+python
+err = norm_angle(math.atan2(wy - pose.y, wx - pose.x) - pose.yaw)
+front = sector_min(laser, 70, 110)
+around = sector_min(laser, 0, NUM_LASER_VALUES - 1)
+rx, ry = repulsion(laser)
+
+turning = front < FRONT_STOP or abs(err) > ANG_BIG
+
+if turning and around < TURN_CLEARANCE:
+    # girar aquí rozaría algo: primero separarse (rx > 0 => obstáculo detrás)
+    v = 0.2 * V_TURN if rx > 0 else -0.2 * V_TURN
+    w = 0.0
+elif front < FRONT_STOP:
+    left = sector_min(laser, 120, 170)
+    right = sector_min(laser, 10, 60)
+    v = 0.0
+    w = 0.8 if left >= right else -0.8
+    if now - last_plan_t > 1.5:
+        need_replan = True
+        stuck_ref, stuck_t, stuck_rot = None, 0.0, 0.0
+elif abs(err) > ANG_BIG:
+    v = 0.0
+    w = math.copysign(max(abs(KP_W * err), W_MIN), err)
+else:
+    v = V_STRAIGHT if abs(err) < 0.15 else V_TURN
+    v *= max(0.0, 1.0 - abs(err) / ANG_BIG)
+    v *= 1.0 - 0.7 * max(0.0, -rx)          # rx < 0: obstáculos delante -> frenar
+    if front < FRONT_CLEAR:
+        v *= front / FRONT_CLEAR
+    elif abs(err) < 0.5 * ANG_BIG:
+        v = max(v, 0.2 * V_TURN)            # mínimo solo con frente libre y rumbo decente
+    w = KP_W * err + K_LAT * ry
+
+w = max(-W_MAX, min(W_MAX, w))
+HAL.setV(v)
+HAL.setW(w)
+
+KP_W, K_LAT y REP_REF siguen necesitando ajuste en el simulador. Empieza con K_LAT bajo y súbelo si roza paredes.
+
+10. Lo que pide el enunciado
+
+1. Mapa preciso. No hace falta código, solo dejar constancia. Si en este simulador HAL.getPose3d() es la pose real, no hay deriva y el mapa no se desalinea. Añade un comentario y una línea en la memoria:
+
+python
+# Pose del simulador = ground truth (sin deriva): no se hace corrección de odometría.
+
+3. Recuperación en esquinas, pasillos y puertas. Un nuevo estado que retrocede (si atrás está libre), gira hacia la dirección más abierta y vuelve a planificar:
+
+python
+RECOVER = 3
+rec_phase, rec_t0, rec_target_yaw = 0, 0.0, 0.0
+BACK_T = 1.0
+
+def start_recover(now):
+    global state, rec_phase, rec_t0, no_route_t0
+    state, rec_phase, rec_t0, no_route_t0 = RECOVER, 0, now, None
+
+def best_heading(yaw, laser):
+    vals = np.array([d if (d is not None and math.isfinite(d) and d > 0) else KONST_REACH
+                     for d in laser.values[:NUM_LASER_VALUES]])
+    padded = np.concatenate([vals[-15:], vals, vals[:15]])
+    smooth = np.convolve(padded, np.ones(31) / 31, mode='valid')   # ventana de 30°
+    i = int(np.argmax(smooth))
+    return norm_angle(yaw + math.radians(i) - math.pi / 2)
+
+Bloque en el bucle principal, junto al de FIN (antes del código de EXPLORING):
+
+python
+if state == RECOVER:
+    if rec_phase == 0:                                   # 1) retroceder
+        rear = sector_min(laser, 250, 290)
+        if rear > 0.4 and now - rec_t0 < BACK_T:
+            HAL.setV(-0.2 * V_TURN); HAL.setW(0.0)
+        else:
+            rec_target_yaw = best_heading(pose.yaw, laser)
+            rec_phase = 1
+    else:                                                # 2) girar hacia lo más abierto
+        e = norm_angle(rec_target_yaw - pose.yaw)
+        if abs(e) < 0.15 or now - rec_t0 > 8.0:
+            state = EXPLORING                            # 3) replanificar
+            need_replan = True
+            next_plan_t = 0.0
+            stuck_ref, stuck_t, stuck_rot = None, 0.0, 0.0
+        else:
+            HAL.setV(0.0)
+            HAL.setW(math.copysign(max(abs(KP_W * e), W_MIN), e))
+    continue
+
+Esto se dispara desde el atasco y desde el giro sin ruta (secciones 8 y 9). Como el atasco ya cuenta fallos por objetivo (register_failure), no entra en bucle infinito: tras MAX_TRIES el objetivo se descarta.

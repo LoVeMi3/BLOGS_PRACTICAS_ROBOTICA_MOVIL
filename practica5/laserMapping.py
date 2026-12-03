@@ -3,7 +3,6 @@ import HAL
 import Frequency
 
 import math
-import random
 import numpy as np
 import time
 from collections import deque
@@ -12,11 +11,11 @@ IDEAL_RATE = 50
 
 V_STRAIGHT = 5 # velocidad lineal máxima
 V_TURN = 3
+W_MAX = 3
 
-K_REP = 0.5 #ir ajustando
-K_LAT = 0.5 #ir ajustando
-d_influence = 0.85
-d_min = 0.05
+D_INFLUENCE = 0.85
+D_MIN = 0.05
+KONST_REACH = 4.0;
 
 SEED_W = 0.8 #rad/s, giro inicial de 360º
 REPLAN_PERIOD = 5.0 #s, cada cuánto replanificas aunque no haga falta
@@ -25,6 +24,9 @@ STUCK_TIME = 4.0 #s, ventana para detectar atasco
 STUCK_DIST = 0.15 #m, si en STUCK_TIME te moviste menos, estás atascado
 FRONT_STOP = 0.35 #m, distancia frontal de parada
 ANG_BIG = 0.8 #rad, si el error de rumbo es mayor, giras en el sitio
+
+KP_W = 0.5 #ir ajustando
+K_LAT = 0.5 #ir ajustando
 
 L_MAX = 5.0
 BLANK = 0.4
@@ -42,11 +44,6 @@ NUM_LASER_VALUES = 360
 #logaritmo de ratio de probabilidad - regla de bayes
 #exploración - llevar a cuenta por los puntos que ya he pasado:
 # estén ocupados o libres, la exploración busca zonas por las que no ha pasado
-
-"""def rd(laser, i):
-    #Lectura del láser saturada a 4 m y con valores no finitos -> 4 m.
-    r = laser.values[i]
-    return min(r, 4.0) if math.isfinite(r) else 4.0"""
 
 def world_to_cell(x, y):
     mx, my, non_yaw = WebGUI.poseToMap(x, y, 0)
@@ -69,7 +66,6 @@ HEIGHT = 970
 WIDTH = 1500
 #el (0,0) del mundo cae en el centro de la matriz
 grid = np.zeros((HEIGHT, WIDTH)) #0 = log-odds, de p = 0.5
-grid_visits = np.zeros((HEIGHT, WIDTH)) #cuántas veces se actualiza cada celda
 
 def norm_angle(a):
     return math.atan2(math.sin(a), math.cos(a))
@@ -77,9 +73,10 @@ def norm_angle(a):
 def sector_min(laser, i0, i1):
     #mínimo de las lecturas válidas entre los índices i0..i1
     vals = [d for d in laser.values[i0:i1 + 1] if d is not None and math.isfinite(d) and d > 0]
-    return min(vals) if vals else 5.0
+    return min(vals) if vals else KONST_REACH
 
-#marcar como no transitable toda celda a menos que el radio del robot de una celda OCCUPIED
+#marcar como no transitable toda celda a menos que el radio del robot 
+# de una celda OCCUPIED
 #engordamos la velda ocupada
 def inflate(mask, r):
     out = mask.copy()
@@ -118,9 +115,9 @@ def in_blacklist(cell, blacklist):
     return False
 
 def plan(pose, blacklist):
-    matrix = classify(grid, grid_visits)
+    matrix = classify(grid)
     occupied = (matrix == OCCUPIED)
-    inflated = inflate(occupied, R_ROBOT) #radio del robot, cómo se saca?
+    inflated = inflate(occupied, R_ROBOT) #radio del robot
     transitable = (matrix == FREE) & ~inflated
 
     start = world_to_cell(pose.x, pose.y)
@@ -165,9 +162,8 @@ def plan(pose, blacklist):
     tgt = cell_to_world(target[0], target[1])
     return (waypoints, tgt)
 
-def classify(grid, grid_visits):
+def classify(grid):
     matrix = np.full((HEIGHT, WIDTH), UNKNOWN, dtype=np.int8)
-    visited = grid_visits > 0
     matrix[visited & (grid < -T_FREE)] = FREE
     matrix[visited & (grid > T_OCC)] = OCCUPIED
     return matrix
@@ -177,14 +173,14 @@ def repulsion(laser):
     ry = 0
     #Distancia válida del láser (inf si es 0, NaN o inf).
     for i, d in enumerate(laser.values[:NUM_LASER_VALUES]):
-        if d is None or math.isnan(d) or math.isinf(d) or d <= 0.0 or d >= d_influence:
+        if d is None or math.isnan(d) or math.isinf(d) or d <= 0.0 or d >= D_INFLUENCE:
             continue
-        d = max(d, d_min)
+        d = max(d, D_MIN)
         ang = math.radians(i)
         ox = d * math.sin(ang)
         oy = -d * math.cos(ang)
-        #ir ajustando K_REP
-        mag = K_REP * (((1.0 / d) - (1.0 / d_influence)) / (d * d))
+        
+        mag = D_INFLUENCE * (((1.0 / d) - (1.0 / D_INFLUENCE)) / (d * d))
         rx += mag * (-ox / d)
         ry += mag * (-oy / d)
     
@@ -231,12 +227,11 @@ def update_map(pose, laser):
     if not (0 <= row < HEIGHT and 0 <= col < WIDTH):
         return -1
     punch = False
-    for i in range(len(laser.values)):
-        #r = rd(laser, i)
+    for i in range(NUM_LASER_VALUES):
         r = laser.values[i]
-        if r is None or not math.isfinite(r) or r >= 5.0:
+        if r is None or not math.isfinite(r) or r >= KONST_REACH:
             punch = False
-            r = 5.0
+            r = KONST_REACH
         else:
             punch = True
         
@@ -247,19 +242,17 @@ def update_map(pose, laser):
         target_row, target_col = world_to_cell(target_x, target_y)
     
         points = get_line_dir((col, row), (target_col, target_row))
-        for px, py in points[:len(points)]:
+        for px, py in points[:len(points) - 1]:
             if (0 <= py < HEIGHT and 0 <= px < WIDTH):
-                grid[py, px] = max(-L_MAX, min(L-1_MAX, grid[py, px] + L_BLANK))
-                grid_visits[py, px] += 1
+                grid[py, px] = max(-L_MAX, min(L_MAX, grid[py, px] + L_BLANK))
         
         end_p_x, end_p_y = points[len(points)]
         if punch and (0 <= end_p_y < HEIGHT and 0 <= end_p_x < WIDTH):
             grid[end_p_y, end_p_x] = max(-L_MAX, min(L_MAX, grid[end_p_y, end_p_x] + L_TAKEN))
-            grid_visits[end_p_y, end_p_x] += 1
 
 def show_map():
     img = np.full((HEIGHT, WIDTH), 127, dtype=np.uint8)
-    img[grid < -T_FREE.5] = 255
+    img[grid < -T_FREE] = 255
     img[grid > T_OCC] = 0
     WebGUI.setUserMap(img)
 
@@ -324,6 +317,8 @@ while True:
         if seed_rot >= 2 * math.pi:
             state = EXPLORING
             need_replan = True
+            stuck_ref = None
+            stuck_t = 0.0
         continue
     if state == FIN:
         HAL.setV(0.0)
@@ -332,6 +327,8 @@ while True:
     #state == EXPLORING
     if not need_replan and now - last_plan_t > REPLAN_PERIOD:
         need_replan = True
+        stuck_ref = None
+        stuck_t = 0.0
     
     if need_replan:
         HAL.setV(0.0)
@@ -355,6 +352,8 @@ while True:
             if len(wps) < 2: #ya estamos en la frontera
                 blacklist.append(tgt)
                 need_replan = True
+                stuck_ref = None
+                stuck_t = 0.0
                 continue
             no_target = 0
             waypoints = wps
@@ -378,6 +377,8 @@ while True:
             blacklist.append(target)
             waypoints = []
             need_replan = True
+            stuck_ref = None
+            stuck_t = 0.0
             HAL.setV(0.0)
             HAL.setW(0.0)
             continue
@@ -390,6 +391,8 @@ while True:
             blacklist.append(target)
             waypoints = []
             need_replan = True
+            stuck_ref = None
+            stuck_t = 0.0
             continue
         stuck_ref = (pose.x, pose.y)
         stuck_t = now
@@ -406,6 +409,8 @@ while True:
         w = 0.8 if left >= right else -0.8
         if now - last_plan_t > 1.5:
             need_replan = True
+            stuck_ref = None
+            stuck_t = 0.0
     elif abs(err) > ANG_BIG: #girar en el sitio
         v = 0.0
         w = KP_W * err
@@ -417,7 +422,7 @@ while True:
         v = max(v, 0.2 * V_TURN)
         w = KP_W * err + K_LAT * ry
 
-    w = max(-W_TOL, min(W_TOL, w))
+    w = max(-W_MAX, min(W_MAX, w))
     HAL.setV(v)
     HAL.setW(w)
 
