@@ -1,0 +1,56 @@
+
+## LASER MAPPING
+
+
+Esta práctica trataba de hacer un programa de un robot que explorara de forma 
+autónoma un almacén y que realizara el mapeo de este con el laser y el odom. El 
+mapeo trataría de clasificar las celdas por las que pasa el robot, clasíficándolas 
+a partir de la probabilidad de que la celda estuviera ocupada: sí, no o no sabemos 
+con seguridad. Termina cuando ha pasado por todas las zonas que no había pasado 
+antes, cuando está ya todo el mapa marcado como conocido. 
+
+Aviso, tengo una exageración de funciones auxiliares para el cálculo de fronteras, 
+de la probabilidad de si está ocupada o no, y de la planificación. Todo ha sido 
+un gran dolor de cabeza.
+
+La probabilidad que guardo en cada celda se llama log-odds, de ahí creamos una 
+cuadrícula que es nuestro mapa. En update_map, cada rayo láser se traza con el algoritmo
+de Bresenham, las celdas por las que pasa el rayo restan (libres, L_BLANK) y la 
+celda del impacto suma (ocupada, L_TAKEN). Si el rayo no choca, sólo limpia hasta CLEAR_RANGE.
+Los valores se clasifican con umbrales (T_FREE, T_OCC): en libre, desconocido y/u 
+ocupado. Hacen falta al menos 2 observaciones para cambiar una celda.
+
+La planificación, que cuenta con bastante funciones auxiliares, sigue los siguientes 
+pasos: infla los obstáculos para obtener celdas verdaderamente transitables, 
+calcula las fronteras (las celdas de al lado a las desconocidas), suma un coste 
+extra (SAFE_COST) a las celdas cercanas a paredes para obtener caminos más centrados, 
+se detiene en la frontera alcanzable y elige el punto más cercano de los de alrededor, 
+y simplifica el camino con los waypoints.
+Los resulyados de plan pueden ser: ok (hay ruta), done (no quedan fronteras) o 
+no_path (hay fronteras, pero inalcanzables).
+
+En el bucle principal, el de los ticks, tenemos una máquina de estados que pasa 
+por los estados de: SEED, un giro inicial para mapear el entorno; EXPLORING, 
+planifica, sigue los waypoints y replanifica cuando llega a un objetivo o se atasca; 
+RECOVER, si se atasca o no encuentra el path, retrocede y gira; y FIN, en que se 
+detiene cuando no quedan más fronteras.
+
+Las demás funciones auxiliares tratan temas de control, seguridad y robustez. 
+Tenemos el controlados proporcional de rumbo hacia el waypoint, con velocidad según 
+el error y la distancia frontal. La repulsión, calculada con el láser, que se suma 
+al giro para alejarse de las paredes. Y algunas reglas de seguridad: si hay un 
+obstáculo muy cerca, se aparta; si hay algo delante, gira hacia el lado más libre; 
+si el error de rumbo es grande, gira en el sitio.
+La lista negra (blacklist) e de fronteras que se han intentado alcanzar sin resolver 
+o que han producido atascos, entonces se meten en la lista negra. También tengo 
+puesto un tiempo límite para estar en un atasco (o lo que se cree que es un atasco) 
+y que entre después de ese tiempo sin moverse en replanifiación o recuperación.
+
+Y eso ha sido todo. 
+No tengo vídeo, no me ha dado tiempo a grabarlo, y lo siento mucho de verdad, 
+porque hasta ahora creo que me había ido bastante bien con las prácticas, estaba 
+contenta. Pero con esta se me ha complicado, avanzaba un paso y tenía otros veinte 
+que hacer y corregir. Por eso hay tantas funciones. Lo siento mucho de verdad, e 
+intentaré tenerlo para el 26. 
+Un saludo. 
+
