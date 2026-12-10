@@ -1,9 +1,108 @@
+The goal of this exercise is to develop a localization algorithm based on the 
+particle filter using the robot’s laser.
+
+En informática, un algoritmo de Monte Carlo es un procedimiento probabilista cuya 
+salida puede ser incorrecta con un valor de probabilidad (normalmente pequeño).
+Si existe un procedimiento para verificar si la respuesta de un algoritmo de Monte 
+Carlo es correcta, y la probabilidad de una respuesta correcta está limitada por 
+encima de cero, entonces, con probabilidad uno, ejecutar el algoritmo repetidamente 
+mientras se prueban las respuestas finalmente arrojará una respuesta correcta.
+
+Programa un robot equipado con un laser y odometría para que se autolocalice de 
+modo fiable en un entorno doméstico cuyo mapa se conoce. Implementa el algoritmo 
+de autolocalización probabilística Montecarlo adaptativo (AMCL), basado en una 
+población dinámica de partículas, cada una de ella con una posición, orientación 
+y peso. Programa el modelo probabilístico de observación láser, que compara la 
+observación recogida por el sensor con la observación teórica desde la posición 
+de cada partícula. Materializa el modelo probabilístico de movimiento con el 
+movimiento incremental medido con la odometría. Para generar las poblaciones 
+sucesivas programa el algoritmo de la ruleta y cuando la población degenere, 
+reiníciala en posiciones aleatorias.
+
+Haz dinámico el número de partículas de la población, adaptativo, de modo que 
+cuando está bien localizado se reduce para reducir el coste computacional y cuando 
+está perdido lo aumenta.
+
+En cada iteración, tu algoritmo tiene que entregar (y visualizar claramente) la 
+posición-orientación del robot estimada.
+
 Tiene que ser un algoritmo concluyente de las partículas.
 Decir con certeza en qué posición creemos que está el robot
-Aprovecharse del cisualizador para comprobar las partículas
+Aprovecharse del visualizador para comprobar las partículas
 Con la observación del láser ver qué partículas tienen más peso 
 Aplicar casi exactamente el mismo algoritmo de probabilidad que la otra práctica, 
 cada partícula tiene una instancia de la distribución probabilística. Hacemos 
 una estracción de la fdp, se la aplicamos a una partícula que hará la gaussiana.
 
 Localización probabilística muestreada
+
+Primer paso: crear entre 500 y 200 partículas aleatorias, array de arrays, array 
+de [x, y, z] aleatoriamente, asignando la probabilidad a cada posición 
+(+ su orientación), pero la probabilidad es la misma en todas. Empezar con muy 
+pocas partículas para ir depurando y refinar el modelo probabilístico.
+Segundo paso: primer filtro de movimiento para cada partícula, moviendo el robot, 
+segundo filtro para la probabilidad de cada partícula, y un 
+tercer filtro "lo de la ruleta"
+
+¿Cómo calculamos el láser teórico?
+Nos dan un mapa. Imaginando que el robot está en una posición con una dirección, 
+lanzamos 20 rayos distribuidos, y por cada haz recorremos posiciones y vamos 
+verificando cada posición hasta que lleguemos a una celda ocupada, y calculamos 
+la distancia. Comparamos el láser teórico con el real. Creo que las funciones:
+
+def add_log(r, c, v):
+    if 0 <= r < HEIGHT and 0 <= c < WIDTH:
+        grid[r, c] = max(-L_MAX, min(L_MAX, grid[r, c] + v))
+
+def update_map(pose, laser):
+    row, col = world_to_cell(pose.x, pose.y)
+    if not (0 <= row < HEIGHT and 0 <= col < WIDTH):
+        return False
+    
+    bb_update(row, col)
+
+    for i in range(NUM_LASER_VALUES):
+        r = laser.values[i]
+        if r is not None and r <= 0:
+            continue
+        punch = r is not None and math.isfinite(r) and r < KONST_REACH
+        if not punch:
+            r = CLEAR_RANGE
+        
+        ang = pose.yaw + math.radians(i) - math.pi/2
+        target_x = pose.x + r * math.cos(ang)
+        target_y = pose.y + r * math.sin(ang)
+        target_row, target_col = world_to_cell(target_x, target_y)
+    
+        bb_update(target_row, target_col)
+
+        points = get_line_dir((col, row), (target_col, target_row))
+        free_pts = points[:-1] if punch else points
+        for px, py in free_pts:
+            add_log(py, px, L_BLANK)
+        if punch:
+            px, py = points[-1]
+            add_log(py, px, L_TAKEN)
+    
+    return True
+
+def line_free(a, b, transitable):
+    for c, r in get_line_dir((a[1], a[0]), (b[1], b[0])): #devuelve (col, row)
+        if not transitable[r, c]:
+            return False
+    return True
+
+#waypoints para cada esquina porque me atraviesa las paredes si no
+def make_cells_wp(path, transitable):
+    waypoints = [path[0]]
+    i = 0
+    while i < len(path) - 1:
+        j = min(len(path) - 1, i + MAX_SKIP)
+        while j > i + 1 and not line_free(path[i], path[j], transitable):
+            j -= 1 
+        waypoints.append(path[j])
+        i = j
+    return waypoints
+
+, podrían servirnos para esta parte del láser teórico.
+
