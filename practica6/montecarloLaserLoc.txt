@@ -1,0 +1,59 @@
+Cómo está montado (sigue tus pasos)
+
+Partículas iniciales: random_particles(n) las reparte en celdas libres del mapa 
+con orientación aleatoria y peso uniforme. Empieza con N_INIT = 50-100 para depurar.
+Movimiento: motion_update usa el incremento de HAL.getOdom() (rot1, trans, rot2) 
+y añade ruido distinto a cada partícula. Solo se actualiza el filtro si el robot 
+se ha movido algo (MIN_TRANS / MIN_ROT). Si resampleas sin movimiento, la población 
+colapsa.
+Láser teórico: no usé update_map, line_free ni make_cells_wp tal cual. Hace lo 
+mismo (lanzar 20 rayos y avanzar hasta la primera celda ocupada), pero vectorizado 
+con numpy para todas las partículas a la vez. Con bucles Python puros sería muy lento.
+Observación: para cada rayo hay una gaussiana sobre (teórico − real), más un suelo 
+P_RANDOM para que un obstáculo no mapeado no hunda a una partícula buena. Todo va 
+en logaritmos y se normaliza al final.
+Ruleta: roulette usa el acumulado de pesos y searchsorted.
+N adaptativo: depende de la dispersión ponderada de las partículas. Con menos de 
+0.3 m usa N_MIN y con más de 2 m usa N_MAX, con interpolación entre ambos.
+Degeneración: si la mejor partícula tiene una verosimilitud media por rayo menor 
+que LOST_AVG_LOGLIK durante 5 iteraciones, reinicia con N_MAX partículas aleatorias.
+Posición estimada: es la media ponderada de las partículas a menos de 1 m de la 
+mejor. Así no promedia entre dos grupos distintos. Se muestra en azul con showPosition.
+
+Cosas que tendrás que comprobar
+
+Conversión de coordenadas: calibro poseToMap con 3 puntos y obtengo una transformación 
+afín, para no llamarla miles de veces. Asumo que devuelve [x_px, y_px, ...]. Si 
+las partículas salen volteadas o fuera del mapa, revisa _pose_to_px.
+Umbral del mapa: FREE_THRESHOLD = 200 supone blanco = libre. Si salen partículas 
+dentro de paredes o fuera de la casa, ajústalo.
+Láser: asumo HAL.getLaserData().values (como en tu código de mapeo), con el 
+índice 0 a la derecha y el 90 al frente.
+Parámetros a ajustar: SIGMA_LASER, TEMPER, A1..A4, MAX_RANGE y LOST_AVG_LOGLIK.
+Conducción: drive() es un avance con esquiva muy básico y las velocidades V_FWD y 
+W_TURN son una suposición. Ajústalas a tu simulador, o cámbialo por tu propia lógica.
+Coste: si va lento, baja N_MAX o N_BEAMS, o sube RAY_STEP_PX.
+
+
+Qué he cambiado
+
+Partículas visibles: show() escala los pesos para que el máximo sea 1.0. Tras la 
+ruleta todas valen igual, así que se dibujan todas con la misma intensidad. También 
+se dibujan desde el inicio, antes de que el robot se mueva.
+Muchas más partículas: N_INIT = 2000 y N_MAX = 4000. Si va lento, bájalas. El 
+tiempo por iteración sale en la consola.
+Penalización de paredes: las partículas dentro de una pared reciben -200 en 
+log-verosimilitud, así que desaparecen en la ruleta.
+Ruido tras la ruleta: un pequeño JITTER evita que las partículas copiadas queden 
+idénticas. Es lo que genera esos "racimos" que se van estrechando, como en tu diapositiva.
+Láser y odometría sincronizados: se leen en el mismo instante. Antes se leía el 
+láser después de procesar el movimiento y quedaban desfasados.
+drive() corregido: ya asigna turn_dir = -1.0. Con el fallo anterior el robot se 
+quedaba empujando la pared.
+Pesos menos picudos: TEMPER = 0.4 en vez de 0.5. Así el filtro no se queda con 
+una hipótesis falsa antes de tener evidencia suficiente.
+
+Qué debería pasar
+Al arrancar verás nubes uniformes por todo el suelo blanco. Al moverse el robot 
+se irán agrupando en "modos" (probablemente varios por la simetría de las salas) 
+y luego colapsarán en uno. Los dos robots del visor deberían acabar juntos.
