@@ -48,61 +48,79 @@ tercer filtro "lo de la ruleta"
 Nos dan un mapa. Imaginando que el robot está en una posición con una dirección, 
 lanzamos 20 rayos distribuidos, y por cada haz recorremos posiciones y vamos 
 verificando cada posición hasta que lleguemos a una celda ocupada, y calculamos 
-la distancia. Comparamos el láser teórico con el real. Creo que las funciones:
+la distancia. Comparamos el láser teórico con el real.
 
-def add_log(r, c, v):
-    if 0 <= r < HEIGHT and 0 <= c < WIDTH:
-        grid[r, c] = max(-L_MAX, min(L_MAX, grid[r, c] + v))
+#################################################################################
 
-def update_map(pose, laser):
-    row, col = world_to_cell(pose.x, pose.y)
-    if not (0 <= row < HEIGHT and 0 <= col < WIDTH):
-        return False
+particles = random_particles(N_INIT)
+w = np.full(N_INIT, 1.0 / N_INIT)
+show(particles, w)
+prev_odom = None
+lost_count = 0
+conv_count = 0
+est = (0.0, 0.0, 0.0)
+it = 0
+
+while True:
+    Frequency.tick(IDEAL_RATE)
+    scan = real_laser()
+
+    o = HAL.getOdom()
+    cur_odom = (o.x, o.y, o.yaw)
+    drive(scan)
+
+    if prev_odom is None:
+        prev_odom = cur_odom
+        continue
+
+    trans = math.hypot(cur_odom[0] - prev_odom[0], cur_odom[1] - prev_odom[1])
+    rot = abs(wrap(cur_odom[2] - prev_odom[2]))
+    if trans < MIN_TRANS and rot < MIN_ROT:
+        WebGUI.showPosition(*est) #sin moverse no tiene sentido actualizar
+        continue
+
+    #movimiento
+    particles = motion_update(particles, prev_odom, cur_odom)
+    prev_odom = cur_odom
+
+    #observación láser
+    t0 = time.time()
+    loglik = log_likelihood(particles, scan)
+    n_valid = max(1, int((scan[BEAM_IDX] < MAX_RANGE - 0.05).sum()))
+    best_avg = loglik.max() / n_valid
+    print(f"t={time.time()-t0:.3f}s  best_avg={loglik.max()/n_valid:.2f}")
+    lw = TEMPER * loglik
+    w = np.exp(lw - lw.max())
+    w /= w.sum()
+
+    #estimación
+    est = estimate_pose(particles, w)
+    spread = weighted_spread(particles, w)
+
+    #degenerada?
+    mass = converged_mass(particles, w, est)
+    conv_count = conv_count + 1 if (mass > 0.9 and best_avg > LOST_AVG_LOGLIK) else 0
+    lost_count = lost_count + 1 if best_avg < LOST_AVG_LOGLIK else 0
+    if lost_count >= LOST_ITERS:
+        particles = random_particles(N_MAX)
+        w = np.full(N_MAX, 1.0 / N_MAX)
+        lost_count = 0
+    else:
+        if conv_count > 15: #sólo encoge tras confirmarlo varias iteraciones
+            n_new = max(N_MIN, int(0.9 * len(particles)))
+        else:
+            n_new = N_MAX
+        particles = roulette(particles, w, n_new)
+        k = int(N_RANDOM_FRAC * n_new)
+        if k > 0 and conv_count <= 15: #inyección de partículas aleatorias
+            particles[:k] = random_particles(k)
+        w = np.full(len(particles), 1.0 / len(particles))
+
+    show(particles, w)
+    WebGUI.showPosition(*est)
     
-    bb_update(row, col)
+#################################################################################
 
-    for i in range(NUM_LASER_VALUES):
-        r = laser.values[i]
-        if r is not None and r <= 0:
-            continue
-        punch = r is not None and math.isfinite(r) and r < KONST_REACH
-        if not punch:
-            r = CLEAR_RANGE
-        
-        ang = pose.yaw + math.radians(i) - math.pi/2
-        target_x = pose.x + r * math.cos(ang)
-        target_y = pose.y + r * math.sin(ang)
-        target_row, target_col = world_to_cell(target_x, target_y)
-    
-        bb_update(target_row, target_col)
-
-        points = get_line_dir((col, row), (target_col, target_row))
-        free_pts = points[:-1] if punch else points
-        for px, py in free_pts:
-            add_log(py, px, L_BLANK)
-        if punch:
-            px, py = points[-1]
-            add_log(py, px, L_TAKEN)
-    
-    return True
-
-def line_free(a, b, transitable):
-    for c, r in get_line_dir((a[1], a[0]), (b[1], b[0])): #devuelve (col, row)
-        if not transitable[r, c]:
-            return False
-    return True
-
-#waypoints para cada esquina porque me atraviesa las paredes si no
-def make_cells_wp(path, transitable):
-    waypoints = [path[0]]
-    i = 0
-    while i < len(path) - 1:
-        j = min(len(path) - 1, i + MAX_SKIP)
-        while j > i + 1 and not line_free(path[i], path[j], transitable):
-            j -= 1 
-        waypoints.append(path[j])
-        i = j
-    return waypoints
-
-, podrían servirnos para esta parte del láser teórico.
+TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS TRAZAS 
+GENTE GENTE GENTE GENTE GENTE GENTE GENTE GENTE GENTE GENTE GENTE
 

@@ -4,6 +4,7 @@ import Frequency
 
 import math
 import numpy as np
+import time
 
 IDEAL_RATE = 50 #20
 MAP_URL = '/resources/exercises/montecarlo_laser_loc/images/mapgrannyannie.png'
@@ -12,23 +13,24 @@ FREE_THRESHOLD = 0.5
 
 # Partículas
 N_INIT = 2000 #para depurar prueba con 50-100
-N_MIN = 200
-N_MAX = 4000
+N_MIN = 800
+N_MAX = 1500 #4000
 
 # Láser
-N_BEAMS = 20 #rayos que usamos de los 180
-MAX_RANGE = 8.0 #se recorta tanto el láser real como el teórico
-SIGMA_LASER = 0.4 #desviación de la gaussiana del modelo de observación
-P_RANDOM = 0.05 #robustez ante lecturas raras/obstáculos no mapeados)
-TEMPER = 0.4 #suaviza los pesos, 20 rayos dan pesos muy picudos
-RAY_STEP_PX = 2.0 #paso del raycasting en píxeles
+N_BEAMS = 18 #rayos que usamos de los 180 //36
+MAX_RANGE = 6.0 #se recorta tanto el láser real como el teórico //8.0
+SIGMA_LASER = 0.3 #desviación de la gaussiana del modelo de observación
+P_RANDOM = 0.05 #robustez ante lecturas raras/obstáculos no mapeados
+N_RANDOM_FRAC = 0.03   # partículas aleatorias inyectadas por iteración
+TEMPER = 0.15 #suaviza los pesos
+RAY_STEP_PX = 2.0 #paso del raycasting en píxeles //1.0
 #log-verosimilitud que se resta a las partículas dentro de una pared
 WALL_PENALTY = 200.0
 
 A1, A2, A3, A4 = 0.05, 0.02, 0.05, 0.02
 MIN_TRANS = 0.05 #sólo actualizamos el filtro si el robot se ha movido
 MIN_ROT = 0.05 #rad
-JITTER_XY = 0.03 #ruido tras la ruleta para no tener partículas idénticas
+JITTER_XY = 0.05 #ruido tras la ruleta para no tener partículas idénticas
 JITTER_YAW = 0.02
 
 #población adaptativa (según dispersión de las partículas)
@@ -39,7 +41,7 @@ SPREAD_HIGH = 2.0 #por encima -> perdido -> N_MAX
 LOST_AVG_LOGLIK = -1.5 #log-verosimilitud media por rayo de la MEJOR partícula
 LOST_ITERS = 5
 
-V_FWD = 0.5
+V_FWD = 0.3 #0.5
 W_TURN = 0.8
 FRONT_STOP = 1.0
 FRONT_CLEAR = 1.5
@@ -52,6 +54,7 @@ gray = map_img[:, :, 0] if map_img.ndim == 3 else map_img
 free_mask = gray > FREE_THRESHOLD
 occ_mask = ~free_mask
 H, W = occ_mask.shape
+
 free_cells = np.argwhere(free_mask) #(fila, col)
 
 def _pose_to_px(x, y):
@@ -60,10 +63,20 @@ def _pose_to_px(x, y):
 
 # Calibramos la transformación afín mundo->píxel una sola vez (así evitamos
 # llamar a poseToMap miles de veces por iteración):  px = A @ [x, y] + p0
-p0 = _pose_to_px(0.0, 0.0)
-A = np.column_stack([_pose_to_px(1.0, 0.0) - p0, _pose_to_px(0.0, 1.0) - p0])
+pts_w = np.array([[x, y] for x in (-10, 0, 10) for y in (-10, 0, 10)], dtype=float)
+pts_p = np.array([_pose_to_px(x, y) for x, y in pts_w])
+M = np.column_stack([pts_w, np.ones(len(pts_w))])
+sol, *_ = np.linalg.lstsq(M, pts_p, rcond=None)   # (3, 2)
+A = sol[:2].T
+p0 = sol[2]
+SWAP_RC = True
+if SWAP_RC:
+    A = A[::-1].copy() #intercambia filas: ahora [col, fila]
+    p0 = p0[::-1].copy()
 A_inv = np.linalg.inv(A)
-PX_PER_M = float(np.linalg.norm(A[:, 0]))
+PX_PER_M = float(np.sqrt(abs(np.linalg.det(A))))
+print(PX_PER_M)
+
 RAY_STEP_M = RAY_STEP_PX / PX_PER_M
 #distancias a muestrear
 RAY_DS = np.arange(RAY_STEP_M, MAX_RANGE + RAY_STEP_M, RAY_STEP_M)
@@ -96,6 +109,10 @@ def in_wall(P):
     py = (A[1, 0] * P[:, 0] + A[1, 1] * P[:, 1] + p0[1]).astype(np.int32)
     out = (px < 0) | (px >= W) | (py < 0) | (py >= H)
     return out | occ_mask[np.clip(py, 0, H - 1), np.clip(px, 0, W - 1)]
+
+def converged_mass(P, w, est):
+    #masa a menos de 1 m de la estimación
+    return w[np.hypot(P[:, 0] - est[0], P[:, 1] - est[1]) < 1.0].sum()
 
 def show(P, w):
     #showParticles usa el peso para dibujar: con 1/N salen invisibles.
@@ -183,12 +200,6 @@ def weighted_spread(P, w):
     var = (w * ((P[:, 0] - mx) ** 2 + (P[:, 1] - my) ** 2)).sum()
     return math.sqrt(var)
 
-def adaptive_n(spread):
-    f = (spread - SPREAD_LOW) / (SPREAD_HIGH - SPREAD_LOW)
-    f = min(1.0, max(0.0, f))
-    return int(N_MIN + f * (N_MAX - N_MIN))
-
-
 # CONDUCCIÓN SIMPLE 
 #avanzar y esquivar con el láser para que el robot se mueva
 turn_dir = 0.0
@@ -217,6 +228,7 @@ w = np.full(N_INIT, 1.0 / N_INIT)
 show(particles, w)
 prev_odom = None
 lost_count = 0
+conv_count = 0
 est = (0.0, 0.0, 0.0)
 it = 0
 
@@ -243,26 +255,35 @@ while True:
     prev_odom = cur_odom
 
     #observación láser
+    t0 = time.time()
     loglik = log_likelihood(particles, scan)
     best_avg = loglik.max() / N_BEAMS
+    
     lw = TEMPER * loglik
     w = np.exp(lw - lw.max())
     w /= w.sum()
 
     #estimación
     est = estimate_pose(particles, w)
-    spread = weighted_spread(particles, w)
+    mass = converged_mass(particles, w, est)
 
     #degenerada?
+    conv_count = conv_count + 1 if (mass > 0.9 and best_avg > LOST_AVG_LOGLIK) else 0
     lost_count = lost_count + 1 if best_avg < LOST_AVG_LOGLIK else 0
     if lost_count >= LOST_ITERS:
         particles = random_particles(N_MAX)
         w = np.full(N_MAX, 1.0 / N_MAX)
         lost_count = 0
     else:
-        particles = roulette(particles, w, adaptive_n(spread))
+        if conv_count > 15: #sólo encoge tras confirmarlo varias iteraciones
+            n_new = max(N_MIN, int(0.9 * len(particles)))
+        else:
+            n_new = N_MAX
+        particles = roulette(particles, w, n_new)
+        k = int(N_RANDOM_FRAC * n_new)
+        if k > 0 and conv_count <= 15: #inyección de partículas aleatorias
+            particles[:k] = random_particles(k)
         w = np.full(len(particles), 1.0 / len(particles))
 
     show(particles, w)
     WebGUI.showPosition(*est)
-
