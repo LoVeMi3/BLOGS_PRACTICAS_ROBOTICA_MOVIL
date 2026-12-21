@@ -57,3 +57,9 @@ Qué debería pasar
 Al arrancar verás nubes uniformes por todo el suelo blanco. Al moverse el robot 
 se irán agrupando en "modos" (probablemente varios por la simetría de las salas) 
 y luego colapsarán en uno. Los dos robots del visor deberían acabar juntos.
+
+
+
+Vídeo de la práctica:
+
+(https://youtu.be/LtUI94c1aL0)
