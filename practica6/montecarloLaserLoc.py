@@ -195,11 +195,6 @@ def estimate_pose(P, w):
                      float((np.cos(P[near, 2]) * ww).sum()))
     return x, y, yaw
 
-def weighted_spread(P, w):
-    mx, my = (P[:, 0] * w).sum(), (P[:, 1] * w).sum()
-    var = (w * ((P[:, 0] - mx) ** 2 + (P[:, 1] - my) ** 2)).sum()
-    return math.sqrt(var)
-
 # CONDUCCIÓN SIMPLE 
 #avanzar y esquivar con el láser para que el robot se mueva
 turn_dir = 0.0
