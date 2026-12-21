@@ -232,3 +232,69 @@ Vídeos de la práctica (con V_STRAIGHT = 10 y V_TURN = 6):
 (https://youtu.be/pH0hZh26peU)
 
 (https://youtu.be/x9GNVnJFS3U)
+
+
+
+
+## MONTECARLO LASER LOC
+
+
+En esta última práctica de lo que se trataba era situar, a partir de partículas y 
+el filtro de Montecarlo, dónde estaba el robot. Lo que se ve es una extensión de 
+partículas por todo el mapa, por las que luego pasamos tres filtros: de movimiento, 
+un láser teórico, y de observación. Tras los filtros lo que debería quedar es un 
+grupo de partículas que sigue al robot de forma exacta seǵun su posición.
+
+Primero empezamos explicando algunas funciones auxiliares, como han sido pix_to_world 
+y wrap: convirtiendo las coordenadas del mundo a celdas y viceversa, y manteniendo 
+los ángulos entre 0 y 180 (ó 180 y 360, lo mismo). Eran muy necesarias para la 
+representación correcta del mundo, y que los cálculos sobre él fueran ciertos.
+
+En segundo lugar tenemos las funciones relacionadas con la representación y ćalculo 
+de las partículas. random_particles empieza creando 2000 partículas con orientación 
+aleatoria por todo el mapa, paredes incluidas, para que luego in_wall detecte qué 
+partículas están dentro de las paredes del mapa y cuáles no. Las funciones 
+converged_mass y show se encargan de la visualización de las partículas en el mapa, 
+del peso de cada una.
+
+El siguiente paso es el filtro de movimiento, que une la odometría incremental con 
+el ruido de cada partícula. motion_update usa el incremento de HAL.getOdom() y 
+añade ruido distinto a cada partícula. Sólo se actualiza el filtro si el robot 
+se ha movido algo, porque si resampleas sin movimiento, la población colapsa.
+
+El segundo filtro es el que creamos a partir del láser teórico, que se encarga 
+de calcular, por raycasting, lo que mediría el rayo que saliera de cada partícula.
+Pero también tenemos real_laser, que limpiar los valores no válidos y los recorta 
+a MAX_RANGE en el láser teórico.
+
+El tercer filtro es el modelo de observación, la combinación de la Gaussiana que 
+compara el láser real con el teórico por rayo, y el suelo uniforme para que un 
+obstáculo no mapeado no hunda a una partícula buena. Todo va 
+en logaritmos y se normaliza al final.
+La ruleta es el remuestreo, usa el acumulado de pesos y copia más veces las que 
+tienen mayor peso, añadiéndoles luego un pequeño ruido que evita que las partículas
+copiadas queden idénticas.
+
+Posteriormente, tengo la función estimate_pose que calcula una media ponderada 
+de las partículas a menos de 1 m de la mejor, y así no promedia entre dos grupos 
+distintos; y la función de dirve, que simplemente se trata la conducción simple 
+del robot, avanzando y esquivando con el láser.
+
+La conclusión del código se puede dividir entre la preparación y el bucle principal.
+La preparación, que sólo se ejecuta una vez, se trata de: cargar el mapa, separar 
+las celdas libres de las ocupadas, calibrar la transformación del mundo a píxeles, 
+elegir 18 rayos de los 180 del láser y crear las 2000 partículas. Por otro lado, 
+en el bucle principal leemos el láser, la odometría, y conduce. Si el robot apenas 
+se ha movido, no se actualiza el filtro. Pero cuando actualizamos el filtro, se 
+aplica el movimiento, se calcula los pesos (suavizados con TEMPER) y se estima la 
+posición. Las partículas dentro de una pared reciben -200 en log-verosimilitud, 
+así que desaparecen en la ruleta. Si la mejor partícula tiene una verosimilitud 
+media por rayo menor que LOST_AVG_LOGLIK durante 5 iteraciones, reinicia con 
+N_MAX partículas aleatorias, se reinicia. Tras más de 15 actualizaciones convergido, 
+reduce un 10 % cada vez hasta 800 y luego ya deja de inyectar. Al final del bucle, 
+show() escala los pesos para que el máximo sea 1.0. Tras la ruleta todas valen igual, 
+así que se dibujan todas con la misma intensidad.
+
+Vídeo de la práctica:
+
+(https://youtu.be/LtUI94c1aL0)
